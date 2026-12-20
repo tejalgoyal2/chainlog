@@ -706,10 +706,10 @@ What the table leaves out:
   I read this as Docker Desktop's port forwarding, not chainlog: in two later
   aborted runs the same thing started within seconds of a node rejoining the
   peer network. Pinning every node's address (the compose file now does)
-  removed it: no wrong answer in runs 4 and 5. The check was a failure when run 2 ran. I then made it a warning,
-  counted in the summary, because it describes Docker and not the cluster. I
-  have not proved the cause; the evidence is the correlation and its absence
-  afterwards.
+  removed it: no wrong answer in runs 4 and 5. The check was a failure when
+  run 2 ran. I then made it a warning, counted in the summary, because it
+  describes Docker and not the cluster. I have not proved the cause; the
+  evidence is the correlation and its absence afterwards.
 - Run 3 was 5 minutes.
 - Run 4 reports 2 failed fault commands. They were `network create` and
   `network disconnect` on a split network that an earlier run of mine, killed
