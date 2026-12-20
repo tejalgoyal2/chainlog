@@ -16,6 +16,10 @@ var (
 	// different entry at the same index after a leader change, so the write
 	// did not happen. Retrying cannot duplicate it.
 	ErrOverwritten = errors.New("node: write lost to a leader change")
+	// ErrStaleSeq means the client has already sent a later request, so this
+	// one's result is no longer kept. A client with one request in flight at a
+	// time never sees it.
+	ErrStaleSeq = errors.New("node: sequence number is older than the client's latest")
 	// ErrTooLarge means the entry is bigger than MaxEntryData.
 	ErrTooLarge = errors.New("node: entry too large")
 	// ErrStopped means the node has shut down.

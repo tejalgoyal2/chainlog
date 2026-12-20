@@ -12,6 +12,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -65,12 +67,19 @@ func run() error {
 		if flag.NArg() != 2 {
 			return errors.New("usage: append <text>")
 		}
+		// One random client id per run and one request, so every retry below
+		// carries the same (client id, seq) and cannot add a second entry.
+		clientID := randomID()
 		return onLeader(targets, *timeout, func(ctx context.Context, c pb.ClientClient, trailer *metadata.MD) error {
-			r, err := c.Append(ctx, &pb.AppendRequest{Data: []byte(flag.Arg(1))}, grpc.Trailer(trailer))
+			r, err := c.Append(ctx, &pb.AppendRequest{Data: []byte(flag.Arg(1)), ClientId: clientID, Seq: 1}, grpc.Trailer(trailer))
 			if err != nil {
 				return err
 			}
-			fmt.Printf("index %d term %d hash %s\n", r.Index, r.Term, hex.EncodeToString(r.Hash))
+			note := ""
+			if r.Duplicate {
+				note = " (already applied; this is the original)"
+			}
+			fmt.Printf("index %d term %d hash %s%s\n", r.Index, r.Term, hex.EncodeToString(r.Hash), note)
 			return nil
 		})
 	case "read":
@@ -88,8 +97,8 @@ func run() error {
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("id %d %s term %d leader %d commit %d applied %d last %d head %s",
-				r.Id, r.State, r.Term, r.Leader, r.Commit, r.Applied, r.LastIndex, short(r.HeadHash)), nil
+			return fmt.Sprintf("id %d %s term %d leader %d commit %d applied %d last %d dups %d head %s",
+				r.Id, r.State, r.Term, r.Leader, r.Commit, r.Applied, r.LastIndex, r.Duplicates, short(r.HeadHash)), nil
 		})
 	case "verify":
 		return eachNode(addrs, *timeout, func(ctx context.Context, c pb.ClientClient) (string, error) {
@@ -105,6 +114,20 @@ func run() error {
 	default:
 		flag.Usage()
 		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+// randomID returns a nonzero random client id. 64 random bits make a clash
+// between two clients negligible.
+func randomID() uint64 {
+	for {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err) // crypto/rand does not fail on supported platforms
+		}
+		if id := binary.BigEndian.Uint64(b[:]); id != 0 {
+			return id
+		}
 	}
 }
 
@@ -124,22 +147,27 @@ func dial(addr string) (*grpc.ClientConn, pb.ClientClient, error) {
 	return conn, pb.NewClientClient(conn), nil
 }
 
+// attemptsPerNode is how many laps over the nodes onLeader makes before it
+// gives up, which is enough to ride out one leader election.
+const attemptsPerNode = 3
+
 // onLeader runs f against nodes until one is the leader and the call succeeds.
 // A node that is down, or not the leader, is skipped; when a follower names the
 // leader and the leader's id is known from --nodes, the next call goes straight
-// there. Any other error (a write lost to a leader change, a timeout) is
-// returned as is: the caller decides whether retrying is safe.
+// there. A timeout or a write lost to a leader change is retried too, which is
+// safe because f sends the same client id and sequence number every time and
+// the cluster answers a repeat with the original entry. Any other error is
+// returned as is.
 func onLeader(nodes []target, timeout time.Duration, f func(context.Context, pb.ClientClient, *metadata.MD) error) error {
 	var errs []error
-	tried := make([]bool, len(nodes))
 	hint := -1
-	for range nodes {
-		i := hint
-		if i < 0 || tried[i] {
-			i = slices.Index(tried, false)
+	for attempt := 0; attempt < attemptsPerNode*len(nodes); attempt++ {
+		i := attempt % len(nodes)
+		if hint >= 0 {
+			i, hint = hint, -1
+		} else if i == 0 && attempt > 0 {
+			time.Sleep(200 * time.Millisecond) // a full lap without a leader: let an election finish
 		}
-		hint = -1
-		tried[i] = true
 		addr := nodes[i].addr
 		conn, c, err := dial(addr)
 		if err != nil {
@@ -154,7 +182,7 @@ func onLeader(nodes []target, timeout time.Duration, f func(context.Context, pb.
 		switch status.Code(err) {
 		case codes.OK:
 			return nil
-		case codes.FailedPrecondition, codes.Unavailable:
+		case codes.FailedPrecondition, codes.Unavailable, codes.Aborted, codes.DeadlineExceeded:
 			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
 			hint = leaderHint(nodes, trailer)
 		default:

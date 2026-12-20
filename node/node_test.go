@@ -379,7 +379,7 @@ func TestAuditLogDetectsTamper(t *testing.T) {
 	prev := raft.Hash{}
 	for i := uint64(1); i <= 5; i++ {
 		e := raft.NewEntry(prev, 1, i, []byte{byte(i)})
-		if err := a.apply(e); err != nil {
+		if _, _, err := a.apply(e); err != nil {
 			t.Fatal(err)
 		}
 		prev = e.Hash
@@ -387,7 +387,7 @@ func TestAuditLogDetectsTamper(t *testing.T) {
 	if te := raft.Verify(a.ents); te != nil {
 		t.Fatalf("clean log: %v", te)
 	}
-	if err := a.apply(raft.NewEntry(prev, 1, 9, []byte("gap"))); err == nil {
+	if _, _, err := a.apply(raft.NewEntry(prev, 1, 9, []byte("gap"))); err == nil {
 		t.Fatal("apply accepted a gap")
 	}
 	a.ents[2].Data = []byte("edited")

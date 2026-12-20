@@ -378,9 +378,16 @@ func (x *Message) GetReadRound() uint64 {
 	return 0
 }
 
+// AppendRequest carries one entry. client_id and seq make a retry safe: a
+// client picks a random nonzero client_id, numbers its requests 1, 2, 3, and
+// reuses the same seq when it retries a request whose outcome it did not see.
+// It keeps one request in flight at a time. client_id 0 means no session, and
+// a retry may then duplicate.
 type AppendRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	ClientId      uint64                 `protobuf:"varint,2,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	Seq           uint64                 `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -422,11 +429,29 @@ func (x *AppendRequest) GetData() []byte {
 	return nil
 }
 
+func (x *AppendRequest) GetClientId() uint64 {
+	if x != nil {
+		return x.ClientId
+	}
+	return 0
+}
+
+func (x *AppendRequest) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+// AppendResponse names the entry holding the request. When duplicate is true
+// the request had already been applied and the fields describe its first
+// appearance.
 type AppendResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
 	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
 	Hash          []byte                 `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
+	Duplicate     bool                   `protobuf:"varint,4,opt,name=duplicate,proto3" json:"duplicate,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -480,6 +505,13 @@ func (x *AppendResponse) GetHash() []byte {
 		return x.Hash
 	}
 	return nil
+}
+
+func (x *AppendResponse) GetDuplicate() bool {
+	if x != nil {
+		return x.Duplicate
+	}
+	return false
 }
 
 type ReadRequest struct {
@@ -607,17 +639,20 @@ func (*StatusRequest) Descriptor() ([]byte, []int) {
 }
 
 type StatusResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
-	State         string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
-	Leader        uint64                 `protobuf:"varint,4,opt,name=leader,proto3" json:"leader,omitempty"`
-	Commit        uint64                 `protobuf:"varint,5,opt,name=commit,proto3" json:"commit,omitempty"`
-	Applied       uint64                 `protobuf:"varint,6,opt,name=applied,proto3" json:"applied,omitempty"`
-	LastIndex     uint64                 `protobuf:"varint,7,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
-	ChainRejects  uint64                 `protobuf:"varint,8,opt,name=chain_rejects,json=chainRejects,proto3" json:"chain_rejects,omitempty"`
-	Length        uint64                 `protobuf:"varint,9,opt,name=length,proto3" json:"length,omitempty"`
-	HeadHash      []byte                 `protobuf:"bytes,10,opt,name=head_hash,json=headHash,proto3" json:"head_hash,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Id           uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Term         uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	State        string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	Leader       uint64                 `protobuf:"varint,4,opt,name=leader,proto3" json:"leader,omitempty"`
+	Commit       uint64                 `protobuf:"varint,5,opt,name=commit,proto3" json:"commit,omitempty"`
+	Applied      uint64                 `protobuf:"varint,6,opt,name=applied,proto3" json:"applied,omitempty"`
+	LastIndex    uint64                 `protobuf:"varint,7,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
+	ChainRejects uint64                 `protobuf:"varint,8,opt,name=chain_rejects,json=chainRejects,proto3" json:"chain_rejects,omitempty"`
+	Length       uint64                 `protobuf:"varint,9,opt,name=length,proto3" json:"length,omitempty"`
+	HeadHash     []byte                 `protobuf:"bytes,10,opt,name=head_hash,json=headHash,proto3" json:"head_hash,omitempty"`
+	// Applied entries that repeated a request already applied. They stay in the
+	// log and in length.
+	Duplicates    uint64 `protobuf:"varint,11,opt,name=duplicates,proto3" json:"duplicates,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -720,6 +755,13 @@ func (x *StatusResponse) GetHeadHash() []byte {
 		return x.HeadHash
 	}
 	return nil
+}
+
+func (x *StatusResponse) GetDuplicates() uint64 {
+	if x != nil {
+		return x.Duplicates
+	}
+	return 0
 }
 
 type VerifyRequest struct {
@@ -861,18 +903,21 @@ const file_chainlog_proto_rawDesc = "" +
 	"\vchain_fault\x18\x11 \x01(\bR\n" +
 	"chainFault\x12\x1d\n" +
 	"\n" +
-	"read_round\x18\x14 \x01(\x04R\treadRound\"#\n" +
+	"read_round\x18\x14 \x01(\x04R\treadRound\"R\n" +
 	"\rAppendRequest\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data\"N\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\x12\x1b\n" +
+	"\tclient_id\x18\x02 \x01(\x04R\bclientId\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x04R\x03seq\"l\n" +
 	"\x0eAppendResponse\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
-	"\x04hash\x18\x03 \x01(\fR\x04hash\"\r\n" +
+	"\x04hash\x18\x03 \x01(\fR\x04hash\x12\x1c\n" +
+	"\tduplicate\x18\x04 \x01(\bR\tduplicate\"\r\n" +
 	"\vReadRequest\"C\n" +
 	"\fReadResponse\x12\x16\n" +
 	"\x06length\x18\x01 \x01(\x04R\x06length\x12\x1b\n" +
 	"\thead_hash\x18\x02 \x01(\fR\bheadHash\"\x0f\n" +
-	"\rStatusRequest\"\x8d\x02\n" +
+	"\rStatusRequest\"\xad\x02\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x14\n" +
@@ -885,7 +930,10 @@ const file_chainlog_proto_rawDesc = "" +
 	"\rchain_rejects\x18\b \x01(\x04R\fchainRejects\x12\x16\n" +
 	"\x06length\x18\t \x01(\x04R\x06length\x12\x1b\n" +
 	"\thead_hash\x18\n" +
-	" \x01(\fR\bheadHash\"\x0f\n" +
+	" \x01(\fR\bheadHash\x12\x1e\n" +
+	"\n" +
+	"duplicates\x18\v \x01(\x04R\n" +
+	"duplicates\"\x0f\n" +
 	"\rVerifyRequest\"\x86\x01\n" +
 	"\x0eVerifyResponse\x12\x18\n" +
 	"\achecked\x18\x01 \x01(\x04R\achecked\x12\x1a\n" +

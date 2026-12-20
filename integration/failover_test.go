@@ -163,3 +163,61 @@ func TestReadOverGRPC(t *testing.T) {
 		}
 	}
 }
+
+// TestRetriedAppendDoesNotDuplicate sends the same (client id, seq) again, as a
+// client does after a timeout, and checks the cluster answers with the
+// original entry and does not grow its log, including after a full restart
+// that rebuilds the session table from disk.
+func TestRetriedAppendDoesNotDuplicate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := newCluster(t, 3)
+
+	req := func(seq uint64, data string) *pb.AppendRequest {
+		return &pb.AppendRequest{Data: []byte(data), ClientId: 77, Seq: seq}
+	}
+	first, err := c.appendReq(ctx, req(1, "transfer 10"))
+	if err != nil || first.Duplicate {
+		t.Fatalf("first append: %+v, %v", first, err)
+	}
+	retry, err := c.appendReq(ctx, req(1, "transfer 10"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !retry.Duplicate || retry.Index != first.Index || !bytes.Equal(retry.Hash, first.Hash) {
+		t.Fatalf("retry = %+v, want the original %+v", retry, first)
+	}
+	second, err := c.appendReq(ctx, req(2, "transfer 20"))
+	if err != nil || second.Duplicate || second.Index != first.Index+1 {
+		t.Fatalf("second append: %+v, %v", second, err)
+	}
+	if err := c.converge(ctx, second.Index); err != nil {
+		t.Fatal(err)
+	}
+
+	c.stopAll(t)
+	c.startAll(t)
+	// A restarted node applies its log again only once a leader's no-op
+	// commits. A retry that arrived before that would reach the log and be
+	// marked when applied; wait, so this checks the common path.
+	if err := c.converge(ctx, second.Index); err != nil {
+		t.Fatal(err)
+	}
+	again, err := c.appendReq(ctx, req(2, "transfer 20"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Duplicate || again.Index != second.Index || !bytes.Equal(again.Hash, second.Hash) {
+		t.Fatalf("retry after restart = %+v, want the original %+v", again, second)
+	}
+	for _, m := range c.members {
+		st, err := c.status(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Duplicates != 0 {
+			t.Fatalf("node %d counts %d duplicates; retries after the original applied should not reach the log", m.id, st.Duplicates)
+		}
+	}
+	c.verifyAll(ctx, t)
+}

@@ -139,11 +139,18 @@ func (c *cluster) stop(t testing.TB, m *member) {
 // and moving on when a node is down or not the leader. It returns when one
 // node accepts or ctx ends.
 func (c *cluster) append(ctx context.Context, data []byte) (*pb.AppendResponse, error) {
+	return c.appendReq(ctx, &pb.AppendRequest{Data: data})
+}
+
+// appendReq is append for a request that carries a client id and sequence
+// number. A retry inside it reuses req, so it is safe for a request with a
+// session whatever the previous attempt did.
+func (c *cluster) appendReq(ctx context.Context, req *pb.AppendRequest) (*pb.AppendResponse, error) {
 	start := int(c.leader.Load())
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		i := (start + attempt) % len(c.members)
 		cctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		r, err := c.members[i].client.Append(cctx, &pb.AppendRequest{Data: data})
+		r, err := c.members[i].client.Append(cctx, req)
 		cancel()
 		if err == nil {
 			c.leader.Store(int32(i))

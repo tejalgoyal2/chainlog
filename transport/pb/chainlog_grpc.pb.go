@@ -150,6 +150,7 @@ const (
 type ClientClient interface {
 	// Append adds one entry and returns once a quorum has stored it. ABORTED
 	// means a leader change replaced the entry, so the write did not happen.
+	// ALREADY_EXISTS means seq is older than the client's latest.
 	Append(ctx context.Context, in *AppendRequest, opts ...grpc.CallOption) (*AppendResponse, error)
 	// Read returns the length and head hash of the applied log.
 	Read(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*ReadResponse, error)
@@ -218,6 +219,7 @@ func (c *clientClient) Verify(ctx context.Context, in *VerifyRequest, opts ...gr
 type ClientServer interface {
 	// Append adds one entry and returns once a quorum has stored it. ABORTED
 	// means a leader change replaced the entry, so the write did not happen.
+	// ALREADY_EXISTS means seq is older than the client's latest.
 	Append(context.Context, *AppendRequest) (*AppendResponse, error)
 	// Read returns the length and head hash of the applied log.
 	Read(context.Context, *ReadRequest) (*ReadResponse, error)

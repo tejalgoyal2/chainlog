@@ -6,37 +6,66 @@ import (
 	"github.com/tejalgoyal2/chainlog/raft"
 )
 
-// Append proposes data and returns once the entry is applied here with the
-// term it was proposed in. That means a quorum stored it.
+// Append proposes data with no client session and returns once the entry is
+// applied here with the term it was proposed in, which means a quorum stored
+// it. It is AppendOnce with client id 0: a retry after a timeout can duplicate.
+func (n *Node) Append(ctx context.Context, data []byte) (raft.Entry, error) {
+	r, err := n.AppendOnce(ctx, 0, 0, data)
+	return r.Entry, err
+}
+
+// AppendResult is the outcome of an AppendOnce.
+type AppendResult struct {
+	Entry raft.Entry
+	// Duplicate is true when the request had already been applied. Entry is
+	// then the first appearance, not a new entry.
+	Duplicate bool
+}
+
+// AppendOnce appends data for client session (clientID, seq) and returns once
+// the entry is applied with the term it was proposed in, which means a quorum
+// stored it.
+//
+// A client sends one request at a time and gives each a larger seq than the
+// last, reusing the same seq when it retries. If that request was already
+// applied, the answer is the original entry with Duplicate set, and the log
+// gains nothing. If the retry races the original, which has not been applied
+// yet, both reach the log and the later one is marked a duplicate when it is
+// applied: see auditLog.apply. A seq older than the client's latest returns
+// ErrStaleSeq. Client id 0 has no session.
 //
 // If a different entry shows up at the proposed index, a new leader replaced
-// ours before the write committed: Append returns ErrOverwritten and the write
-// did not happen. A context that ends first gives no answer either way; the
-// entry may still commit, so a caller that retries after a timeout can
-// duplicate. A node that is not the leader returns ErrNotLeader.
+// ours before the write committed: AppendOnce returns ErrOverwritten and the
+// write did not happen. A context that ends first gives no answer either way;
+// the entry may still commit, which is the case sessions exist for. A node that
+// is not the leader returns ErrNotLeader.
 //
-// The request goes to the node's proposal queue rather than running as a query,
-// so that every request queued while the loop was busy (usually in a disk
-// write) is proposed before the next Ready: see drainProposals.
-func (n *Node) Append(ctx context.Context, data []byte) (raft.Entry, error) {
+// The request goes to the node's proposal queue rather than running as a
+// query, so that every request queued while the loop was busy (usually in a
+// disk write) is proposed before the next Ready: see drainInputs.
+func (n *Node) AppendOnce(ctx context.Context, clientID, seq uint64, data []byte) (AppendResult, error) {
+	if len(data) == 0 {
+		return AppendResult{}, raft.ErrEmptyCommand
+	}
 	if len(data) > MaxEntryData {
-		return raft.Entry{}, ErrTooLarge
+		return AppendResult{}, ErrTooLarge
 	}
 	res := make(chan appendResult, 1)
+	p := proposal{clientID: clientID, seq: seq, data: encodePayload(clientID, seq, data), res: res}
 	select {
-	case n.proposals <- proposal{data: data, res: res}:
+	case n.proposals <- p:
 	case <-ctx.Done():
-		return raft.Entry{}, ctx.Err()
+		return AppendResult{}, ctx.Err()
 	case <-n.done:
-		return raft.Entry{}, ErrStopped
+		return AppendResult{}, ErrStopped
 	}
 	select {
 	case r := <-res:
-		return r.entry, r.err
+		return AppendResult{Entry: r.entry, Duplicate: r.duplicate}, r.err
 	case <-ctx.Done():
-		return raft.Entry{}, ctx.Err()
+		return AppendResult{}, ctx.Err()
 	case <-n.done:
-		return raft.Entry{}, ErrStopped
+		return AppendResult{}, ErrStopped
 	}
 }
 
@@ -74,13 +103,16 @@ type Status struct {
 	raft.Status
 	Length uint64 // applied entries
 	Head   raft.Hash
+	// Duplicates counts applied entries that repeated a request already applied
+	// (or were superseded by a later one). They are in the log and in Length.
+	Duplicates uint64
 }
 
 // Status reports the node's role, term, commit point and applied head. It
 // works on any node.
 func (n *Node) Status(ctx context.Context) (Status, error) {
 	return ask(ctx, n, func() (Status, error) {
-		return Status{Status: n.rn.Status(), Length: n.sm.length(), Head: n.sm.head()}, nil
+		return Status{Status: n.rn.Status(), Length: n.sm.length(), Head: n.sm.head(), Duplicates: n.sm.dups}, nil
 	})
 }
 

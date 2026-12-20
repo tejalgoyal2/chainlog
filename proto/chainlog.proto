@@ -77,6 +77,7 @@ message Message {
 service Client {
   // Append adds one entry and returns once a quorum has stored it. ABORTED
   // means a leader change replaced the entry, so the write did not happen.
+  // ALREADY_EXISTS means seq is older than the client's latest.
   rpc Append(AppendRequest) returns (AppendResponse);
   // Read returns the length and head hash of the applied log.
   rpc Read(ReadRequest) returns (ReadResponse);
@@ -87,14 +88,25 @@ service Client {
   rpc Verify(VerifyRequest) returns (VerifyResponse);
 }
 
+// AppendRequest carries one entry. client_id and seq make a retry safe: a
+// client picks a random nonzero client_id, numbers its requests 1, 2, 3, and
+// reuses the same seq when it retries a request whose outcome it did not see.
+// It keeps one request in flight at a time. client_id 0 means no session, and
+// a retry may then duplicate.
 message AppendRequest {
   bytes data = 1;
+  uint64 client_id = 2;
+  uint64 seq = 3;
 }
 
+// AppendResponse names the entry holding the request. When duplicate is true
+// the request had already been applied and the fields describe its first
+// appearance.
 message AppendResponse {
   uint64 index = 1;
   uint64 term = 2;
   bytes hash = 3;
+  bool duplicate = 4;
 }
 
 message ReadRequest {}
@@ -117,6 +129,9 @@ message StatusResponse {
   uint64 chain_rejects = 8;
   uint64 length = 9;
   bytes head_hash = 10;
+  // Applied entries that repeated a request already applied. They stay in the
+  // log and in length.
+  uint64 duplicates = 11;
 }
 
 message VerifyRequest {}

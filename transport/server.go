@@ -79,11 +79,12 @@ func (s *clientServer) Append(ctx context.Context, req *pb.AppendRequest) (*pb.A
 	if len(req.GetData()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "data is empty")
 	}
-	e, err := s.n.Append(ctx, req.GetData())
+	r, err := s.n.AppendOnce(ctx, req.GetClientId(), req.GetSeq(), req.GetData())
 	if err != nil {
 		return nil, toStatus(ctx, err)
 	}
-	return &pb.AppendResponse{Index: e.Index, Term: e.Term, Hash: e.Hash[:]}, nil
+	e := r.Entry
+	return &pb.AppendResponse{Index: e.Index, Term: e.Term, Hash: e.Hash[:], Duplicate: r.Duplicate}, nil
 }
 
 func (s *clientServer) Read(ctx context.Context, _ *pb.ReadRequest) (*pb.ReadResponse, error) {
@@ -103,6 +104,7 @@ func (s *clientServer) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.Sta
 		Id: uint64(st.ID), Term: st.Term, State: st.State.String(), Leader: uint64(st.Leader),
 		Commit: st.Commit, Applied: st.Applied, LastIndex: st.LastIndex,
 		ChainRejects: uint64(st.ChainRejects), Length: st.Length, HeadHash: st.Head[:],
+		Duplicates: st.Duplicates,
 	}, nil
 }
 
@@ -125,7 +127,8 @@ const LeaderHeader = "chainlog-leader"
 // toStatus maps node errors to gRPC codes the client can act on: a node that
 // is not the leader is FAILED_PRECONDITION (try another, using the leader id in
 // the LeaderHeader trailer when there is one), an overwritten write is ABORTED
-// (retry; it did not happen), a stopped node is UNAVAILABLE.
+// (retry; it did not happen), a seq older than the client's latest is
+// ALREADY_EXISTS, a stopped node is UNAVAILABLE.
 func toStatus(ctx context.Context, err error) error {
 	var nl *node.NotLeaderError
 	switch {
@@ -139,6 +142,8 @@ func toStatus(ctx context.Context, err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, node.ErrOverwritten):
 		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, node.ErrStaleSeq):
+		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, node.ErrTooLarge):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, node.ErrStopped):

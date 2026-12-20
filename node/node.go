@@ -92,8 +92,9 @@ type Node struct {
 // proposal is a client Append handed to the loop. res receives the result of
 // the proposal: an immediate error, or the applied entry later.
 type proposal struct {
-	data []byte
-	res  chan<- appendResult
+	clientID, seq uint64 // the client session, zero for none
+	data          []byte // the entry payload, header included
+	res           chan<- appendResult
 }
 
 // waiter is a client Append waiting for its entry to be applied.
@@ -103,8 +104,9 @@ type waiter struct {
 }
 
 type appendResult struct {
-	entry raft.Entry
-	err   error
+	entry     raft.Entry
+	duplicate bool // entry is the request's first appearance, not the one proposed now
+	err       error
 }
 
 // New builds a node. It does not start it; call Run.
@@ -233,6 +235,14 @@ func (n *Node) drainInputs() {
 // propose hands one client entry to raft and parks the client until the entry
 // is applied. Raft only logs it; nothing is sent until the next Ready.
 func (n *Node) propose(p proposal) {
+	// A retry of a request that is already applied is answered from the
+	// session table and never reaches the log. Only a retry that races its
+	// original, which has not been applied yet, gets proposed again; apply
+	// then marks it.
+	if o, orig, ok := n.sm.replay(p.clientID, p.seq); ok {
+		p.res <- sessionResult(o, orig)
+		return
+	}
 	idx, term, err := n.rn.Propose(p.data)
 	if err != nil {
 		if err == raft.ErrNotLeader {
@@ -262,10 +272,11 @@ func (n *Node) ready() error {
 		}
 		// 3 and 4. Apply, then answer the clients waiting on each entry.
 		for _, e := range rd.CommittedEntries {
-			if err := n.sm.apply(e); err != nil {
+			o, orig, err := n.sm.apply(e)
+			if err != nil {
 				return err
 			}
-			n.resolve(e)
+			n.resolve(e, o, orig)
 		}
 		// 5. Reads whose leadership check passed wait for the apply above, then
 		// answer. Anything still waiting from a leadership that has ended fails.
@@ -278,8 +289,9 @@ func (n *Node) ready() error {
 }
 
 // resolve answers the client waiting on e's index, if any. The entry at that
-// index being from another term means a new leader overwrote ours.
-func (n *Node) resolve(e raft.Entry) {
+// index being from another term means a new leader overwrote ours. o and orig
+// are what applying e meant: a duplicate answers with the original entry.
+func (n *Node) resolve(e raft.Entry, o outcome, orig raft.Entry) {
 	w, ok := n.waiters[e.Index]
 	if !ok {
 		return
@@ -289,7 +301,19 @@ func (n *Node) resolve(e raft.Entry) {
 		w.res <- appendResult{err: ErrOverwritten}
 		return
 	}
-	w.res <- appendResult{entry: e}
+	if o == fresh {
+		w.res <- appendResult{entry: e}
+		return
+	}
+	w.res <- sessionResult(o, orig)
+}
+
+// sessionResult is the answer for a request the session table has seen before.
+func sessionResult(o outcome, orig raft.Entry) appendResult {
+	if o == duplicate {
+		return appendResult{entry: orig, duplicate: true}
+	}
+	return appendResult{err: ErrStaleSeq}
 }
 
 // logRole logs term and leadership changes.
