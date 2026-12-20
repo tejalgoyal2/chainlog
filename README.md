@@ -834,6 +834,92 @@ What these show:
 - None of this says what a real deployment would do: its nodes would have
   separate disks and a network between them.
 
+### Snapshots and compaction
+
+Measured on 2026-12-20 on the same machine, three nodes in one process over
+gRPC on loopback, each with a WAL and an audit store in a temporary directory on
+the internal SSD (macOS, `F_FULLFSYNC`), 128-byte payloads, no `-race`. The
+numbers are per node. Reproduce with
+
+```sh
+CHAINLOG_MEASURE=1 go test -run TestMeasureSnapshots -v -count=1 -timeout 3h ./integration/
+```
+
+Disk and restart. 1,000,000 appends from 64 clients, then every node stopped.
+"Before" is the commit before this work (0ff3b21): a WAL only, with every
+applied entry also held in memory. "Compaction off" is this code with
+`--snapshot-every=0`; "every 10,000" is `chainlogd`'s default. Restart to ready
+is the time from starting the node to its first Status answer that reports all
+1,000,000 entries applied, with the files in the page cache, so it is the cost
+of reading and checking them and not of the disk. A node that restarts alone
+applies nothing in the before build until a leader tells it the commit index, so
+the only comparable figure is all three nodes restarting together, which
+includes an election.
+
+| | WAL on disk | Audit store | Total on disk | Restart to ready, one node alone | Restart to ready, all three |
+| --- | --- | --- | --- | --- | --- |
+| Before (0ff3b21) | 234.0 MB, 4 files | none | 234.0 MB | never reported | 0.84, 0.86, 1.04 s |
+| Compaction off | 234.0 MB, 4 files | 234.0 MB | 468.0 MB | 0.65, 0.65, 0.72 s | 1.26, 1.27, 1.27 s |
+| Every 10,000 entries | 32.7 MB, 1 file | 234.0 MB | 266.7 MB | 0.35, 0.35, 0.35 s | 0.67, 0.67, 0.67 s |
+
+Three restarts per cell. What the table says:
+
+- With compaction off the node now holds every entry twice, once in the WAL and
+  once in the store, so the disk use doubles. That is the price of the audit
+  store, and compaction is what pays it back.
+- With compaction on the WAL keeps a segment, not the log. The total is 14% more
+  than the old WAL alone (266.7 MB against 234.0 MB): the entries once, in the
+  store, plus the WAL's tail. The tail is between 10,000 and 20,000 entries plus
+  whatever shares a segment with them, here one 32.7 MB segment.
+- Restart is faster with compaction on than off (0.35 against 0.65 s) because
+  there is less WAL to read, and faster than the old build when all three nodes
+  restart (0.67 against 0.84 to 1.04 s). It is not much faster, because the store
+  is still read and its hash chain still checked from the first entry, and I
+  expect most of the 0.35 s is that; I did not time the parts. Restart time
+  still grows with the whole log. Checking the chain on open was the
+  requirement, and a restart that did not read the whole store would need a
+  checkpoint the node trusts, which I did not add.
+- The three runs of each cell are close, but each cell is one build of one
+  cluster, not a distribution. The fills took 9m00s (compaction off), 8m49s
+  (every 10,000) and 12m42s (before, 1,313 appends per second against about
+  1,850). I did not find out why the old build was slower and I would not read it
+  as an effect of this change.
+
+Catch-up. A follower is stopped after 1,000 entries, the other two append
+200,000 more with 64 clients, then it is started. Time is from starting the node
+to its first Status answer that reports every entry. Bytes are what crossed
+loopback toward it, counted by a TCP proxy in front of every node. Run 1 has no
+byte figure: its proxy added a connection's bytes only when the connection
+closed, which missed the Raft stream that stays open. I fixed that for run 2.
+
+| | Time to catch up | Bytes sent toward it |
+| --- | --- | --- |
+| Compaction off: AppendEntries, run 1 | 20.2 s | |
+| Compaction off: AppendEntries, run 2 | 20.7 s | 24,051 MB |
+| Every 10,000: snapshot, run 1 | 1.5 s | |
+| Every 10,000: snapshot, run 2 | 2.8 s | 73.5 MB |
+
+The snapshot is 7 to 14 times faster here. The follower fetched the roughly
+189,000 entries between the end of its store and the leader's snapshot in one
+stream, and got the rest as ordinary entries. Part of the gap is that a stream of entries costs one disk
+write at the end, where AppendEntries costs one per batch of 256, and part is
+the next row.
+
+The first row's byte count is the result I did not expect. The 200,000 entries
+are about 42.6 MB, and the leader sent 24,051 MB toward the follower, about 560
+times as much. The cause is in the replication code that was there before this
+change, not in snapshots: the leader starts a new AppendEntries from `next` at
+every heartbeat and every commit, and each answer to any of them sends the next
+batch, so while a follower is far behind every heartbeat adds another chain
+sending the same batches, and the follower accepts all but the first as
+duplicates. About 600 heartbeats fall in 20 seconds. A follower within a batch
+or two of the leader never shows it. A snapshot avoids it for the bulk of the log
+(73.5 MB in the second snapshot run, of which the 10,000 entries after the
+snapshot are the amplified part). I did not fix it: the fix is flow control for
+AppendEntries (one batch outstanding to a follower that is far behind), it
+changes the messages the simulator pins, and it deserves its own measurement.
+It is the first item under What is next.
+
 ## Fault testing with real processes
 
 The simulator injects faults into a model of the cluster. This test injects them
@@ -1212,5 +1298,8 @@ not compared with a second node.
 
 ## What is next
 
-Network faults that delay and drop instead of
+Flow control for AppendEntries: a leader should keep one batch outstanding to a
+follower that is far behind, instead of starting a new chain of batches at every
+heartbeat (see Snapshots and compaction under Measured results, where it sent
+560 times the bytes of the entries). Network faults that delay and drop instead of
 cutting cleanly (for example `tc netem` inside the containers).

@@ -1,6 +1,6 @@
 # Bugs the simulator found
 
-Every entry has the seed, the symptom, the root cause and the fix. Replay a seed
+Every entry has the seed or test, the symptom, the root cause and the fix (or says there is none yet). Replay a seed
 with `go test ./sim -run TestReplay -seed=N -nodes=K -v`. The replay command
 reproduces the failure only on the commit named in the entry; after the fix the
 same seed passes.
@@ -98,6 +98,34 @@ connections and checks that messages follow. I did not run the old transport
 against the fixed compose file, so I cannot separate this bug's share of the
 60-second outage from other changes made at the same time; the log line and the
 absence of any such outage in the runs that followed are the evidence.
+
+## 5. A far-behind follower was sent every batch hundreds of times (found by measuring snapshots, not fixed)
+
+Symptom: a follower stopped while 200,000 entries (about 42.6 MB) were appended,
+then restarted with snapshots off, took 20 seconds to catch up, and the leader
+sent 24,051 MB toward it, about 560 times the data. `TestMeasureSnapshots` in
+`integration` counts the bytes through a TCP proxy. Nothing was wrong with the
+result: the follower's log was identical afterwards.
+
+Root cause: In `raft/node.go`, the leader sends AppendEntries from `next[p]` at
+every heartbeat and every commit, and each success answer to any of them sends
+the next batch. Nothing limits how many batches are outstanding, so while a
+follower is far behind every heartbeat starts another chain that sends the same
+batches. The follower stores the first copy and accepts the rest as duplicates.
+About 660 heartbeats fall in 20 seconds, which matches the factor. A follower
+within a batch or two of the leader is not affected, which is why no test or
+sweep saw it.
+
+Fix: none yet. It needs flow control: one batch outstanding to a follower that
+is far behind, and a send from a heartbeat only when nothing is outstanding or
+the outstanding batch has timed out. That changes the messages the simulator
+pins and the latency the throughput table measures, so it should be its own
+change with its own measurement. Snapshots hide it for the bulk of a long
+absence (73.5 MB in the same test with snapshots on).
+
+Lesson: a replication test that checks the result cannot see a protocol that
+works by sending everything many times. The simulator counts messages, not
+bytes, and a byte count per follower would have shown this.
 
 ## What the real-process runs did not find
 

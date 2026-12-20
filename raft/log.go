@@ -1,5 +1,7 @@
 package raft
 
+import "fmt"
+
 // raftLog is the node's in-memory log. ents[0] is a sentinel for the entry at
 // index offset: it keeps that entry's term and hash and nothing else, which is
 // all the log-matching check and the hash chain need from the entries below the
@@ -51,6 +53,12 @@ func (l *raftLog) hash(i uint64) Hash { return l.ents[i-l.offset].Hash }
 func (l *raftLog) slice(lo, hi uint64) []Entry {
 	if lo >= hi {
 		return nil
+	}
+	if lo <= l.offset || hi > l.lastIndex()+1 {
+		// A slice past the end would otherwise read whatever the backing array
+		// still holds there, and a slice below the sentinel would read entries
+		// that were compacted.
+		panic(fmt.Sprintf("raft: log slice [%d,%d) is outside the entries held, %d to %d", lo, hi, l.firstIndex(), l.lastIndex()))
 	}
 	return append([]Entry(nil), l.ents[lo-l.offset:hi-l.offset]...)
 }

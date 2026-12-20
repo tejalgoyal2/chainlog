@@ -3,7 +3,9 @@
 # Raft mistake patched into a throwaway copy of the repo) must be caught by the
 # table tests, the seed sweep, or both. The sweep is run twice: once with only
 # the continuous invariants (-lin-every=0) and once with Porcupine checking the
-# client history as well, to show what each layer adds. A mutant no suite
+# client history as well, to show what each layer adds, and a third time with
+# compaction off, because with it on a follower never falls far enough behind
+# for the replication path to see a long catch-up. A mutant no suite
 # catches means the checkers or the fault model are too weak, and the script
 # exits non-zero.
 #
@@ -41,11 +43,13 @@ mutant() {
   if echo "$unit" | grep -q '^ok'; then u="survived"; else u="caught"; fi
   inv=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" -lin-every=0 2>&1)
   lin=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" 2>&1)
+  off=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" -lin-every=0 -snap-every=0 2>&1)
   echo "$name"
   echo "    table tests:           $u"
   echo "    sweep, invariants:     $(verdict "$inv")"
   echo "    sweep, + Porcupine:    $(verdict "$lin")"
-  if [ "$u" = survived ] && [ "$(verdict "$lin")" = survived ]; then survived=1; fi
+  echo "    sweep, no compaction:  $(verdict "$off")"
+  if [ "$u" = survived ] && [ "$(verdict "$lin")" = survived ] && [ "$(verdict "$off")" = survived ]; then survived=1; fi
 }
 
 mutant "commit entries from older terms (Figure 8)" raft/node.go \
