@@ -1,0 +1,8 @@
+# gitleaks defaults, plus a rule for personal email addresses.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "email-address"
+description = "A personal email address"
+regex = '''[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|icloud|proton|uvic)\.[a-z.]+'''

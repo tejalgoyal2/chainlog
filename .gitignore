@@ -1,0 +1,19 @@
+# Secrets never enter this repo.
+.env
+.env.*
+*.pem
+*.key
+credentials
+
+# Build output and test artefacts.
+/bin/
+/dist/
+*.test
+*.out
+*.prof
+*.trace
+
+# Editor and OS files.
+.DS_Store
+.idea/
+.vscode/
