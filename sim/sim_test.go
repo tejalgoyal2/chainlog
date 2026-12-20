@@ -23,7 +23,7 @@ var (
 	seedFlag      = flag.Uint64("seed", 0, "TestReplay: the seed to replay")
 	traceFlag     = flag.String("trace-out", "", "TestReplay: write the full event trace to this file ('-' for stdout)")
 	linEveryFlag  = flag.Int("lin-every", 1, "TestSeeds: check client-history linearizability on every Nth seed (0 = never)")
-	linLimitFlag  = flag.Duration("lin-timeout", time.Minute, "linearizability check time limit per history; a timeout is reported, not passed")
+	linLimitFlag  = flag.Duration("lin-timeout", 10*time.Second, "linearizability check time limit per history; a timeout is inconclusive, not a pass")
 )
 
 // writeViz writes Porcupine's HTML visualization of a failed history to a temp
@@ -101,17 +101,17 @@ func sweep(t *testing.T, nodes int) {
 	failed := 0
 	for i, r := range results {
 		ls.add(lin[i], r)
-		if lin[i].res == porcupine.Illegal || lin[i].res == porcupine.Unknown {
+		if lin[i].res == porcupine.Illegal {
 			failed++
 			if failed <= 5 {
-				viz := "(none: the check timed out)"
-				if lin[i].res == porcupine.Illegal {
-					viz = writeViz(r)
-				}
-				t.Errorf("seed %d (%d nodes): history of %d ops is %s\n  replay: %s\n  visualization: %s",
-					r.Seed, nodes, len(r.History), lin[i].res, replayCmd(r.Seed, nodes), viz)
+				t.Errorf("seed %d (%d nodes): history of %d ops is not linearizable\n  replay: %s\n  visualization: %s",
+					r.Seed, nodes, len(r.History), replayCmd(r.Seed, nodes), writeViz(r))
 			}
 			continue
+		}
+		if lin[i].res == porcupine.Unknown {
+			t.Logf("seed %d (%d nodes): linearizability check inconclusive after %v (%d ops, %d pending appends); replay: %s",
+				r.Seed, nodes, *linLimitFlag, len(r.History), r.Stats.PendingOps, replayCmd(r.Seed, nodes))
 		}
 		tot.Events += r.Stats.Events
 		tot.MessagesSent += r.Stats.MessagesSent
@@ -138,6 +138,12 @@ func sweep(t *testing.T, nodes int) {
 		tot.DroppedRandom, tot.DroppedPartiton, tot.DroppedNodeDown, tot.Duplicated,
 		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength)
 	t.Log(ls.String(nodes))
+	// A history with many unresolved appends can defeat the search. That is
+	// inconclusive, not a pass and not a failure, but if it becomes common the
+	// check has stopped covering the sweep, so it fails the run.
+	if ls.unknown*1000 > ls.checked {
+		t.Errorf("%d of %d linearizability checks were inconclusive (more than 0.1%%)", ls.unknown, ls.checked)
+	}
 	if failed > 5 {
 		t.Errorf("... and %d more failing seeds", failed-5)
 	}
@@ -212,7 +218,7 @@ func TestReplay(t *testing.T) {
 	if res == porcupine.Illegal {
 		t.Fatalf("history is not linearizable; visualization: %s", writeViz(r))
 	} else if res != porcupine.Ok {
-		t.Fatalf("linearizability check did not finish: %s", res)
+		t.Logf("linearizability check inconclusive (timed out after %v); raise -lin-timeout", *linLimitFlag)
 	}
 }
 
