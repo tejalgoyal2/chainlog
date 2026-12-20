@@ -1,0 +1,135 @@
+# Five chainlog nodes for the real-process fault test (cmd/chaos).
+#
+# Each node has two networks. "peer" carries Raft traffic and is the one the
+# chaos driver disconnects containers from, which is what a partition is here.
+# "client" carries the published client ports, so the driver on the host can
+# still reach a node that is cut off from its peers, as a real client can.
+# gw_priority makes the client network the one Docker publishes ports through.
+# The client network gives every node a fixed address: Docker Desktop kept
+# forwarding a published port to an address that a restarted container no
+# longer had, so the host port of one node reached another.
+#
+# Data lives in named volumes, not bind mounts, so fsync goes to the Linux VM's
+# disk and not through a macOS file-sharing layer.
+name: chainlog
+
+x-node: &node
+  build: .
+  image: chainlog:chaos
+  restart: "no"
+  stop_grace_period: 2s
+
+services:
+  n1:
+    <<: *node
+    container_name: chainlog-n1
+    command:
+      - --id=1
+      - --peers=1=peer1:7000,2=peer2:7000,3=peer3:7000,4=peer4:7000,5=peer5:7000
+      - --client-addr=0.0.0.0:8000
+      - --peer-listen=0.0.0.0:7000
+      - --data-dir=/data
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - n1-data:/data
+    networks:
+      peer:
+        aliases: [peer1]
+      client:
+        gw_priority: 10
+        ipv4_address: 172.28.0.11
+
+  n2:
+    <<: *node
+    container_name: chainlog-n2
+    command:
+      - --id=2
+      - --peers=1=peer1:7000,2=peer2:7000,3=peer3:7000,4=peer4:7000,5=peer5:7000
+      - --client-addr=0.0.0.0:8000
+      - --peer-listen=0.0.0.0:7000
+      - --data-dir=/data
+    ports:
+      - "127.0.0.1:8002:8000"
+    volumes:
+      - n2-data:/data
+    networks:
+      peer:
+        aliases: [peer2]
+      client:
+        gw_priority: 10
+        ipv4_address: 172.28.0.12
+
+  n3:
+    <<: *node
+    container_name: chainlog-n3
+    command:
+      - --id=3
+      - --peers=1=peer1:7000,2=peer2:7000,3=peer3:7000,4=peer4:7000,5=peer5:7000
+      - --client-addr=0.0.0.0:8000
+      - --peer-listen=0.0.0.0:7000
+      - --data-dir=/data
+    ports:
+      - "127.0.0.1:8003:8000"
+    volumes:
+      - n3-data:/data
+    networks:
+      peer:
+        aliases: [peer3]
+      client:
+        gw_priority: 10
+        ipv4_address: 172.28.0.13
+
+  n4:
+    <<: *node
+    container_name: chainlog-n4
+    command:
+      - --id=4
+      - --peers=1=peer1:7000,2=peer2:7000,3=peer3:7000,4=peer4:7000,5=peer5:7000
+      - --client-addr=0.0.0.0:8000
+      - --peer-listen=0.0.0.0:7000
+      - --data-dir=/data
+    ports:
+      - "127.0.0.1:8004:8000"
+    volumes:
+      - n4-data:/data
+    networks:
+      peer:
+        aliases: [peer4]
+      client:
+        gw_priority: 10
+        ipv4_address: 172.28.0.14
+
+  n5:
+    <<: *node
+    container_name: chainlog-n5
+    command:
+      - --id=5
+      - --peers=1=peer1:7000,2=peer2:7000,3=peer3:7000,4=peer4:7000,5=peer5:7000
+      - --client-addr=0.0.0.0:8000
+      - --peer-listen=0.0.0.0:7000
+      - --data-dir=/data
+    ports:
+      - "127.0.0.1:8005:8000"
+    volumes:
+      - n5-data:/data
+    networks:
+      peer:
+        aliases: [peer5]
+      client:
+        gw_priority: 10
+        ipv4_address: 172.28.0.15
+
+networks:
+  peer: {}
+  client:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  n1-data: {}
+  n2-data: {}
+  n3-data: {}
+  n4-data: {}
+  n5-data: {}
