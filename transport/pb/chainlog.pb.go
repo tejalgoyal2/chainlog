@@ -32,6 +32,7 @@ const (
 	MsgType_MSG_APP_RESP         MsgType = 4
 	MsgType_MSG_PRE_VOTE         MsgType = 5
 	MsgType_MSG_PRE_VOTE_RESP    MsgType = 6
+	MsgType_MSG_SNAP             MsgType = 7
 )
 
 // Enum value maps for MsgType.
@@ -44,6 +45,7 @@ var (
 		4: "MSG_APP_RESP",
 		5: "MSG_PRE_VOTE",
 		6: "MSG_PRE_VOTE_RESP",
+		7: "MSG_SNAP",
 	}
 	MsgType_value = map[string]int32{
 		"MSG_TYPE_UNSPECIFIED": 0,
@@ -53,6 +55,7 @@ var (
 		"MSG_APP_RESP":         4,
 		"MSG_PRE_VOTE":         5,
 		"MSG_PRE_VOTE_RESP":    6,
+		"MSG_SNAP":             7,
 	}
 )
 
@@ -83,6 +86,129 @@ func (MsgType) EnumDescriptor() ([]byte, []int) {
 	return file_chainlog_proto_rawDescGZIP(), []int{0}
 }
 
+type FetchRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	FromIndex uint64                 `protobuf:"varint,1,opt,name=from_index,json=fromIndex,proto3" json:"from_index,omitempty"`
+	// The last index wanted, inclusive.
+	ToIndex       uint64 `protobuf:"varint,2,opt,name=to_index,json=toIndex,proto3" json:"to_index,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FetchRequest) Reset() {
+	*x = FetchRequest{}
+	mi := &file_chainlog_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FetchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FetchRequest) ProtoMessage() {}
+
+func (x *FetchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chainlog_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FetchRequest.ProtoReflect.Descriptor instead.
+func (*FetchRequest) Descriptor() ([]byte, []int) {
+	return file_chainlog_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *FetchRequest) GetFromIndex() uint64 {
+	if x != nil {
+		return x.FromIndex
+	}
+	return 0
+}
+
+func (x *FetchRequest) GetToIndex() uint64 {
+	if x != nil {
+		return x.ToIndex
+	}
+	return 0
+}
+
+// Snapshot mirrors raft.Snapshot: the entry at index, and what the state
+// machine needs to continue from it.
+type Snapshot struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	Hash          []byte                 `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
+	Meta          []byte                 `protobuf:"bytes,4,opt,name=meta,proto3" json:"meta,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Snapshot) Reset() {
+	*x = Snapshot{}
+	mi := &file_chainlog_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Snapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Snapshot) ProtoMessage() {}
+
+func (x *Snapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chainlog_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
+func (*Snapshot) Descriptor() ([]byte, []int) {
+	return file_chainlog_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *Snapshot) GetIndex() uint64 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *Snapshot) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *Snapshot) GetHash() []byte {
+	if x != nil {
+		return x.Hash
+	}
+	return nil
+}
+
+func (x *Snapshot) GetMeta() []byte {
+	if x != nil {
+		return x.Meta
+	}
+	return nil
+}
+
 type PeerAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -91,7 +217,7 @@ type PeerAck struct {
 
 func (x *PeerAck) Reset() {
 	*x = PeerAck{}
-	mi := &file_chainlog_proto_msgTypes[0]
+	mi := &file_chainlog_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -103,7 +229,7 @@ func (x *PeerAck) String() string {
 func (*PeerAck) ProtoMessage() {}
 
 func (x *PeerAck) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[0]
+	mi := &file_chainlog_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -116,7 +242,7 @@ func (x *PeerAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerAck.ProtoReflect.Descriptor instead.
 func (*PeerAck) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{0}
+	return file_chainlog_proto_rawDescGZIP(), []int{2}
 }
 
 // Entry mirrors raft.Entry. Hashes are 32-byte SHA-256 digests.
@@ -133,7 +259,7 @@ type Entry struct {
 
 func (x *Entry) Reset() {
 	*x = Entry{}
-	mi := &file_chainlog_proto_msgTypes[1]
+	mi := &file_chainlog_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -145,7 +271,7 @@ func (x *Entry) String() string {
 func (*Entry) ProtoMessage() {}
 
 func (x *Entry) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[1]
+	mi := &file_chainlog_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -158,7 +284,7 @@ func (x *Entry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Entry.ProtoReflect.Descriptor instead.
 func (*Entry) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{1}
+	return file_chainlog_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Entry) GetIndex() uint64 {
@@ -220,6 +346,8 @@ type Message struct {
 	ConflictIndex uint64 `protobuf:"varint,15,opt,name=conflict_index,json=conflictIndex,proto3" json:"conflict_index,omitempty"`
 	ConflictTerm  uint64 `protobuf:"varint,16,opt,name=conflict_term,json=conflictTerm,proto3" json:"conflict_term,omitempty"`
 	ChainFault    bool   `protobuf:"varint,17,opt,name=chain_fault,json=chainFault,proto3" json:"chain_fault,omitempty"`
+	// MsgSnap.
+	Snap *Snapshot `protobuf:"bytes,21,opt,name=snap,proto3" json:"snap,omitempty"`
 	// Set on MsgApp and echoed on MsgAppResp while the leader is confirming its
 	// leadership for ReadIndex. It is a round number, not request bytes: the
 	// leader batches many reads into one round.
@@ -230,7 +358,7 @@ type Message struct {
 
 func (x *Message) Reset() {
 	*x = Message{}
-	mi := &file_chainlog_proto_msgTypes[2]
+	mi := &file_chainlog_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -242,7 +370,7 @@ func (x *Message) String() string {
 func (*Message) ProtoMessage() {}
 
 func (x *Message) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[2]
+	mi := &file_chainlog_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -255,7 +383,7 @@ func (x *Message) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Message.ProtoReflect.Descriptor instead.
 func (*Message) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{2}
+	return file_chainlog_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Message) GetType() MsgType {
@@ -377,6 +505,13 @@ func (x *Message) GetChainFault() bool {
 	return false
 }
 
+func (x *Message) GetSnap() *Snapshot {
+	if x != nil {
+		return x.Snap
+	}
+	return nil
+}
+
 func (x *Message) GetReadRound() uint64 {
 	if x != nil {
 		return x.ReadRound
@@ -400,7 +535,7 @@ type AppendRequest struct {
 
 func (x *AppendRequest) Reset() {
 	*x = AppendRequest{}
-	mi := &file_chainlog_proto_msgTypes[3]
+	mi := &file_chainlog_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -412,7 +547,7 @@ func (x *AppendRequest) String() string {
 func (*AppendRequest) ProtoMessage() {}
 
 func (x *AppendRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[3]
+	mi := &file_chainlog_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -425,7 +560,7 @@ func (x *AppendRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendRequest.ProtoReflect.Descriptor instead.
 func (*AppendRequest) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{3}
+	return file_chainlog_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *AppendRequest) GetData() []byte {
@@ -464,7 +599,7 @@ type AppendResponse struct {
 
 func (x *AppendResponse) Reset() {
 	*x = AppendResponse{}
-	mi := &file_chainlog_proto_msgTypes[4]
+	mi := &file_chainlog_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -476,7 +611,7 @@ func (x *AppendResponse) String() string {
 func (*AppendResponse) ProtoMessage() {}
 
 func (x *AppendResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[4]
+	mi := &file_chainlog_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -489,7 +624,7 @@ func (x *AppendResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendResponse.ProtoReflect.Descriptor instead.
 func (*AppendResponse) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{4}
+	return file_chainlog_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *AppendResponse) GetIndex() uint64 {
@@ -528,7 +663,7 @@ type ReadRequest struct {
 
 func (x *ReadRequest) Reset() {
 	*x = ReadRequest{}
-	mi := &file_chainlog_proto_msgTypes[5]
+	mi := &file_chainlog_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -540,7 +675,7 @@ func (x *ReadRequest) String() string {
 func (*ReadRequest) ProtoMessage() {}
 
 func (x *ReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[5]
+	mi := &file_chainlog_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -553,7 +688,7 @@ func (x *ReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
 func (*ReadRequest) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{5}
+	return file_chainlog_proto_rawDescGZIP(), []int{7}
 }
 
 type ReadResponse struct {
@@ -566,7 +701,7 @@ type ReadResponse struct {
 
 func (x *ReadResponse) Reset() {
 	*x = ReadResponse{}
-	mi := &file_chainlog_proto_msgTypes[6]
+	mi := &file_chainlog_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -578,7 +713,7 @@ func (x *ReadResponse) String() string {
 func (*ReadResponse) ProtoMessage() {}
 
 func (x *ReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[6]
+	mi := &file_chainlog_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -591,7 +726,7 @@ func (x *ReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadResponse.ProtoReflect.Descriptor instead.
 func (*ReadResponse) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{6}
+	return file_chainlog_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ReadResponse) GetLength() uint64 {
@@ -616,7 +751,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_chainlog_proto_msgTypes[7]
+	mi := &file_chainlog_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -628,7 +763,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[7]
+	mi := &file_chainlog_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -641,7 +776,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{7}
+	return file_chainlog_proto_rawDescGZIP(), []int{9}
 }
 
 type StatusResponse struct {
@@ -658,14 +793,20 @@ type StatusResponse struct {
 	HeadHash     []byte                 `protobuf:"bytes,10,opt,name=head_hash,json=headHash,proto3" json:"head_hash,omitempty"`
 	// Applied entries that repeated a request already applied. They stay in the
 	// log and in length.
-	Duplicates    uint64 `protobuf:"varint,11,opt,name=duplicates,proto3" json:"duplicates,omitempty"`
+	Duplicates uint64 `protobuf:"varint,11,opt,name=duplicates,proto3" json:"duplicates,omitempty"`
+	// Snapshots this node took, snapshots it installed from a leader, snapshot
+	// transfers that failed, and the index the Raft log starts after.
+	Snapshots     uint64 `protobuf:"varint,12,opt,name=snapshots,proto3" json:"snapshots,omitempty"`
+	Installed     uint64 `protobuf:"varint,13,opt,name=installed,proto3" json:"installed,omitempty"`
+	InstallErrors uint64 `protobuf:"varint,14,opt,name=install_errors,json=installErrors,proto3" json:"install_errors,omitempty"`
+	SnapshotIndex uint64 `protobuf:"varint,15,opt,name=snapshot_index,json=snapshotIndex,proto3" json:"snapshot_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_chainlog_proto_msgTypes[8]
+	mi := &file_chainlog_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +818,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[8]
+	mi := &file_chainlog_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +831,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{8}
+	return file_chainlog_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StatusResponse) GetId() uint64 {
@@ -770,6 +911,34 @@ func (x *StatusResponse) GetDuplicates() uint64 {
 	return 0
 }
 
+func (x *StatusResponse) GetSnapshots() uint64 {
+	if x != nil {
+		return x.Snapshots
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetInstalled() uint64 {
+	if x != nil {
+		return x.Installed
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetInstallErrors() uint64 {
+	if x != nil {
+		return x.InstallErrors
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetSnapshotIndex() uint64 {
+	if x != nil {
+		return x.SnapshotIndex
+	}
+	return 0
+}
+
 type VerifyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -778,7 +947,7 @@ type VerifyRequest struct {
 
 func (x *VerifyRequest) Reset() {
 	*x = VerifyRequest{}
-	mi := &file_chainlog_proto_msgTypes[9]
+	mi := &file_chainlog_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -790,7 +959,7 @@ func (x *VerifyRequest) String() string {
 func (*VerifyRequest) ProtoMessage() {}
 
 func (x *VerifyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[9]
+	mi := &file_chainlog_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -803,7 +972,7 @@ func (x *VerifyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyRequest.ProtoReflect.Descriptor instead.
 func (*VerifyRequest) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{9}
+	return file_chainlog_proto_rawDescGZIP(), []int{11}
 }
 
 type VerifyResponse struct {
@@ -819,7 +988,7 @@ type VerifyResponse struct {
 
 func (x *VerifyResponse) Reset() {
 	*x = VerifyResponse{}
-	mi := &file_chainlog_proto_msgTypes[10]
+	mi := &file_chainlog_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -831,7 +1000,7 @@ func (x *VerifyResponse) String() string {
 func (*VerifyResponse) ProtoMessage() {}
 
 func (x *VerifyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[10]
+	mi := &file_chainlog_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -844,7 +1013,7 @@ func (x *VerifyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyResponse.ProtoReflect.Descriptor instead.
 func (*VerifyResponse) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{10}
+	return file_chainlog_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *VerifyResponse) GetChecked() uint64 {
@@ -887,7 +1056,7 @@ type EntriesRequest struct {
 
 func (x *EntriesRequest) Reset() {
 	*x = EntriesRequest{}
-	mi := &file_chainlog_proto_msgTypes[11]
+	mi := &file_chainlog_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -899,7 +1068,7 @@ func (x *EntriesRequest) String() string {
 func (*EntriesRequest) ProtoMessage() {}
 
 func (x *EntriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[11]
+	mi := &file_chainlog_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -912,7 +1081,7 @@ func (x *EntriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EntriesRequest.ProtoReflect.Descriptor instead.
 func (*EntriesRequest) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{11}
+	return file_chainlog_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *EntriesRequest) GetFromIndex() uint64 {
@@ -938,7 +1107,7 @@ type EntriesResponse struct {
 
 func (x *EntriesResponse) Reset() {
 	*x = EntriesResponse{}
-	mi := &file_chainlog_proto_msgTypes[12]
+	mi := &file_chainlog_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -950,7 +1119,7 @@ func (x *EntriesResponse) String() string {
 func (*EntriesResponse) ProtoMessage() {}
 
 func (x *EntriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chainlog_proto_msgTypes[12]
+	mi := &file_chainlog_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -963,7 +1132,7 @@ func (x *EntriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EntriesResponse.ProtoReflect.Descriptor instead.
 func (*EntriesResponse) Descriptor() ([]byte, []int) {
-	return file_chainlog_proto_rawDescGZIP(), []int{12}
+	return file_chainlog_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *EntriesResponse) GetEntries() []*Entry {
@@ -977,14 +1146,23 @@ var File_chainlog_proto protoreflect.FileDescriptor
 
 const file_chainlog_proto_rawDesc = "" +
 	"\n" +
-	"\x0echainlog.proto\x12\vchainlog.v1\"\t\n" +
+	"\x0echainlog.proto\x12\vchainlog.v1\"H\n" +
+	"\fFetchRequest\x12\x1d\n" +
+	"\n" +
+	"from_index\x18\x01 \x01(\x04R\tfromIndex\x12\x19\n" +
+	"\bto_index\x18\x02 \x01(\x04R\atoIndex\"\\\n" +
+	"\bSnapshot\x12\x14\n" +
+	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
+	"\x04hash\x18\x03 \x01(\fR\x04hash\x12\x12\n" +
+	"\x04meta\x18\x04 \x01(\fR\x04meta\"\t\n" +
 	"\aPeerAck\"v\n" +
 	"\x05Entry\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\x12\x1b\n" +
 	"\tprev_hash\x18\x04 \x01(\fR\bprevHash\x12\x12\n" +
-	"\x04hash\x18\x05 \x01(\fR\x04hash\"\xd0\x04\n" +
+	"\x04hash\x18\x05 \x01(\fR\x04hash\"\xfb\x04\n" +
 	"\aMessage\x12(\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x14.chainlog.v1.MsgTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -1005,7 +1183,8 @@ const file_chainlog_proto_rawDesc = "" +
 	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex\x12#\n" +
 	"\rconflict_term\x18\x10 \x01(\x04R\fconflictTerm\x12\x1f\n" +
 	"\vchain_fault\x18\x11 \x01(\bR\n" +
-	"chainFault\x12\x1d\n" +
+	"chainFault\x12)\n" +
+	"\x04snap\x18\x15 \x01(\v2\x15.chainlog.v1.SnapshotR\x04snap\x12\x1d\n" +
 	"\n" +
 	"read_round\x18\x14 \x01(\x04R\treadRound\"R\n" +
 	"\rAppendRequest\x12\x12\n" +
@@ -1021,7 +1200,7 @@ const file_chainlog_proto_rawDesc = "" +
 	"\fReadResponse\x12\x16\n" +
 	"\x06length\x18\x01 \x01(\x04R\x06length\x12\x1b\n" +
 	"\thead_hash\x18\x02 \x01(\fR\bheadHash\"\x0f\n" +
-	"\rStatusRequest\"\xad\x02\n" +
+	"\rStatusRequest\"\xb7\x03\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x14\n" +
@@ -1037,7 +1216,11 @@ const file_chainlog_proto_rawDesc = "" +
 	" \x01(\fR\bheadHash\x12\x1e\n" +
 	"\n" +
 	"duplicates\x18\v \x01(\x04R\n" +
-	"duplicates\"\x0f\n" +
+	"duplicates\x12\x1c\n" +
+	"\tsnapshots\x18\f \x01(\x04R\tsnapshots\x12\x1c\n" +
+	"\tinstalled\x18\r \x01(\x04R\tinstalled\x12%\n" +
+	"\x0einstall_errors\x18\x0e \x01(\x04R\rinstallErrors\x12%\n" +
+	"\x0esnapshot_index\x18\x0f \x01(\x04R\rsnapshotIndex\"\x0f\n" +
 	"\rVerifyRequest\"\x86\x01\n" +
 	"\x0eVerifyResponse\x12\x18\n" +
 	"\achecked\x18\x01 \x01(\x04R\achecked\x12\x1a\n" +
@@ -1049,7 +1232,7 @@ const file_chainlog_proto_rawDesc = "" +
 	"from_index\x18\x01 \x01(\x04R\tfromIndex\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\rR\x05limit\"?\n" +
 	"\x0fEntriesResponse\x12,\n" +
-	"\aentries\x18\x01 \x03(\v2\x12.chainlog.v1.EntryR\aentries*\x8c\x01\n" +
+	"\aentries\x18\x01 \x03(\v2\x12.chainlog.v1.EntryR\aentries*\x9a\x01\n" +
 	"\aMsgType\x12\x18\n" +
 	"\x14MSG_TYPE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bMSG_VOTE\x10\x01\x12\x11\n" +
@@ -1057,9 +1240,11 @@ const file_chainlog_proto_rawDesc = "" +
 	"\aMSG_APP\x10\x03\x12\x10\n" +
 	"\fMSG_APP_RESP\x10\x04\x12\x10\n" +
 	"\fMSG_PRE_VOTE\x10\x05\x12\x15\n" +
-	"\x11MSG_PRE_VOTE_RESP\x10\x062<\n" +
+	"\x11MSG_PRE_VOTE_RESP\x10\x06\x12\f\n" +
+	"\bMSG_SNAP\x10\a2\x80\x01\n" +
 	"\x04Raft\x124\n" +
-	"\x04Peer\x12\x14.chainlog.v1.Message\x1a\x14.chainlog.v1.PeerAck(\x012\xd4\x02\n" +
+	"\x04Peer\x12\x14.chainlog.v1.Message\x1a\x14.chainlog.v1.PeerAck(\x01\x12B\n" +
+	"\x05Fetch\x12\x19.chainlog.v1.FetchRequest\x1a\x1c.chainlog.v1.EntriesResponse0\x012\xd4\x02\n" +
 	"\x06Client\x12A\n" +
 	"\x06Append\x12\x1a.chainlog.v1.AppendRequest\x1a\x1b.chainlog.v1.AppendResponse\x12;\n" +
 	"\x04Read\x12\x18.chainlog.v1.ReadRequest\x1a\x19.chainlog.v1.ReadResponse\x12A\n" +
@@ -1080,44 +1265,49 @@ func file_chainlog_proto_rawDescGZIP() []byte {
 }
 
 var file_chainlog_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chainlog_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_chainlog_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_chainlog_proto_goTypes = []any{
 	(MsgType)(0),            // 0: chainlog.v1.MsgType
-	(*PeerAck)(nil),         // 1: chainlog.v1.PeerAck
-	(*Entry)(nil),           // 2: chainlog.v1.Entry
-	(*Message)(nil),         // 3: chainlog.v1.Message
-	(*AppendRequest)(nil),   // 4: chainlog.v1.AppendRequest
-	(*AppendResponse)(nil),  // 5: chainlog.v1.AppendResponse
-	(*ReadRequest)(nil),     // 6: chainlog.v1.ReadRequest
-	(*ReadResponse)(nil),    // 7: chainlog.v1.ReadResponse
-	(*StatusRequest)(nil),   // 8: chainlog.v1.StatusRequest
-	(*StatusResponse)(nil),  // 9: chainlog.v1.StatusResponse
-	(*VerifyRequest)(nil),   // 10: chainlog.v1.VerifyRequest
-	(*VerifyResponse)(nil),  // 11: chainlog.v1.VerifyResponse
-	(*EntriesRequest)(nil),  // 12: chainlog.v1.EntriesRequest
-	(*EntriesResponse)(nil), // 13: chainlog.v1.EntriesResponse
+	(*FetchRequest)(nil),    // 1: chainlog.v1.FetchRequest
+	(*Snapshot)(nil),        // 2: chainlog.v1.Snapshot
+	(*PeerAck)(nil),         // 3: chainlog.v1.PeerAck
+	(*Entry)(nil),           // 4: chainlog.v1.Entry
+	(*Message)(nil),         // 5: chainlog.v1.Message
+	(*AppendRequest)(nil),   // 6: chainlog.v1.AppendRequest
+	(*AppendResponse)(nil),  // 7: chainlog.v1.AppendResponse
+	(*ReadRequest)(nil),     // 8: chainlog.v1.ReadRequest
+	(*ReadResponse)(nil),    // 9: chainlog.v1.ReadResponse
+	(*StatusRequest)(nil),   // 10: chainlog.v1.StatusRequest
+	(*StatusResponse)(nil),  // 11: chainlog.v1.StatusResponse
+	(*VerifyRequest)(nil),   // 12: chainlog.v1.VerifyRequest
+	(*VerifyResponse)(nil),  // 13: chainlog.v1.VerifyResponse
+	(*EntriesRequest)(nil),  // 14: chainlog.v1.EntriesRequest
+	(*EntriesResponse)(nil), // 15: chainlog.v1.EntriesResponse
 }
 var file_chainlog_proto_depIdxs = []int32{
 	0,  // 0: chainlog.v1.Message.type:type_name -> chainlog.v1.MsgType
-	2,  // 1: chainlog.v1.Message.entries:type_name -> chainlog.v1.Entry
-	2,  // 2: chainlog.v1.EntriesResponse.entries:type_name -> chainlog.v1.Entry
-	3,  // 3: chainlog.v1.Raft.Peer:input_type -> chainlog.v1.Message
-	4,  // 4: chainlog.v1.Client.Append:input_type -> chainlog.v1.AppendRequest
-	6,  // 5: chainlog.v1.Client.Read:input_type -> chainlog.v1.ReadRequest
-	8,  // 6: chainlog.v1.Client.Status:input_type -> chainlog.v1.StatusRequest
-	10, // 7: chainlog.v1.Client.Verify:input_type -> chainlog.v1.VerifyRequest
-	12, // 8: chainlog.v1.Client.Entries:input_type -> chainlog.v1.EntriesRequest
-	1,  // 9: chainlog.v1.Raft.Peer:output_type -> chainlog.v1.PeerAck
-	5,  // 10: chainlog.v1.Client.Append:output_type -> chainlog.v1.AppendResponse
-	7,  // 11: chainlog.v1.Client.Read:output_type -> chainlog.v1.ReadResponse
-	9,  // 12: chainlog.v1.Client.Status:output_type -> chainlog.v1.StatusResponse
-	11, // 13: chainlog.v1.Client.Verify:output_type -> chainlog.v1.VerifyResponse
-	13, // 14: chainlog.v1.Client.Entries:output_type -> chainlog.v1.EntriesResponse
-	9,  // [9:15] is the sub-list for method output_type
-	3,  // [3:9] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	4,  // 1: chainlog.v1.Message.entries:type_name -> chainlog.v1.Entry
+	2,  // 2: chainlog.v1.Message.snap:type_name -> chainlog.v1.Snapshot
+	4,  // 3: chainlog.v1.EntriesResponse.entries:type_name -> chainlog.v1.Entry
+	5,  // 4: chainlog.v1.Raft.Peer:input_type -> chainlog.v1.Message
+	1,  // 5: chainlog.v1.Raft.Fetch:input_type -> chainlog.v1.FetchRequest
+	6,  // 6: chainlog.v1.Client.Append:input_type -> chainlog.v1.AppendRequest
+	8,  // 7: chainlog.v1.Client.Read:input_type -> chainlog.v1.ReadRequest
+	10, // 8: chainlog.v1.Client.Status:input_type -> chainlog.v1.StatusRequest
+	12, // 9: chainlog.v1.Client.Verify:input_type -> chainlog.v1.VerifyRequest
+	14, // 10: chainlog.v1.Client.Entries:input_type -> chainlog.v1.EntriesRequest
+	3,  // 11: chainlog.v1.Raft.Peer:output_type -> chainlog.v1.PeerAck
+	15, // 12: chainlog.v1.Raft.Fetch:output_type -> chainlog.v1.EntriesResponse
+	7,  // 13: chainlog.v1.Client.Append:output_type -> chainlog.v1.AppendResponse
+	9,  // 14: chainlog.v1.Client.Read:output_type -> chainlog.v1.ReadResponse
+	11, // 15: chainlog.v1.Client.Status:output_type -> chainlog.v1.StatusResponse
+	13, // 16: chainlog.v1.Client.Verify:output_type -> chainlog.v1.VerifyResponse
+	15, // 17: chainlog.v1.Client.Entries:output_type -> chainlog.v1.EntriesResponse
+	11, // [11:18] is the sub-list for method output_type
+	4,  // [4:11] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_chainlog_proto_init() }
@@ -1131,7 +1321,7 @@ func file_chainlog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chainlog_proto_rawDesc), len(file_chainlog_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

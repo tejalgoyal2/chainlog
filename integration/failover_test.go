@@ -282,3 +282,85 @@ func TestEntriesMatchAcrossNodes(t *testing.T) {
 		t.Fatalf("found %d client entries, want 10", seen)
 	}
 }
+
+// TestSnapshotsOverGRPC runs the whole snapshot path on real nodes over real
+// gRPC: a node is down while the others write far past their compaction point,
+// then rejoins and must catch up through InstallSnapshot, fetching only the
+// entries it lacks from the leader's store. Every node must end with the same
+// complete log, and a restart of the whole cluster must resume from the stores.
+func TestSnapshotsOverGRPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	c := newClusterWith(t, 3, 20)
+	for i := 0; i < 10; i++ {
+		if _, err := c.append(ctx, []byte(fmt.Sprintf("before-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	victim := c.members[2]
+	c.stop(t, victim)
+	const writes = 300
+	var last uint64
+	for i := 0; i < writes; i++ {
+		r, err := c.append(ctx, []byte(fmt.Sprintf("away-%03d", i)))
+		if err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		last = r.Index
+	}
+	c.start(t, victim)
+	if err := c.converge(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.status(ctx, victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Installed == 0 || st.InstallErrors != 0 {
+		t.Fatalf("the rejoined node installed %d snapshots with %d errors; it should have caught up through one", st.Installed, st.InstallErrors)
+	}
+	lead, err := c.leaderMember(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ls, _ := c.status(ctx, lead); ls.Snapshots == 0 || ls.SnapshotIndex == 0 {
+		t.Fatalf("the leader never compacted: %+v", ls)
+	}
+	c.verifyAll(ctx, t)
+	readAll := func(m *member) []*pb.Entry {
+		var out []*pb.Entry
+		for from := uint64(1); ; {
+			r, err := m.client.Entries(ctx, &pb.EntriesRequest{FromIndex: from, Limit: 500})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Entries) == 0 {
+				return out
+			}
+			out = append(out, r.Entries...)
+			from = r.Entries[len(r.Entries)-1].Index + 1
+		}
+	}
+	ref := readAll(lead)
+	for _, m := range c.members {
+		got := readAll(m)
+		if len(got) < int(last) {
+			t.Fatalf("node %d serves %d entries, want at least %d", m.id, len(got), last)
+		}
+		for i := 0; i < int(last); i++ {
+			if got[i].Index != ref[i].Index || !bytes.Equal(got[i].Hash, ref[i].Hash) || !bytes.Equal(got[i].Data, ref[i].Data) {
+				t.Fatalf("node %d differs from the leader at index %d", m.id, i+1)
+			}
+		}
+	}
+
+	c.stopAll(t)
+	c.startAll(t)
+	if err := c.converge(ctx, last); err != nil {
+		t.Fatalf("after restarting every node: %v", err)
+	}
+	if _, err := c.append(ctx, []byte("after-restart")); err != nil {
+		t.Fatal(err)
+	}
+	c.verifyAll(ctx, t)
+}

@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	"github.com/tejalgoyal2/chainlog/internal/daemon"
 	"github.com/tejalgoyal2/chainlog/node"
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 	"github.com/tejalgoyal2/chainlog/wal"
 )
 
@@ -49,6 +51,7 @@ func run() error {
 		heartbeat     = flag.Int("heartbeat-ticks", 3, "ticks between leader heartbeats")
 		preVote       = flag.Bool("pre-vote", true, "ask the others before campaigning, so a node that was cut off does not raise the term (every node of a cluster should use the same setting)")
 		checkQuorum   = flag.Bool("check-quorum", true, "a leader steps down when a majority has not answered it for an election timeout, and nodes that recently heard from a leader ignore vote requests")
+		snapshotEvery = flag.Uint64("snapshot-every", 10000, "compact the Raft log and the WAL once this many entries are applied past the last snapshot; the entries stay in the audit store (0: never)")
 		debug         = flag.Bool("debug", false, "log at debug level")
 	)
 	flag.Parse()
@@ -71,7 +74,7 @@ func run() error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	store, restored, err := openStorage(*dataDir, log)
+	storage, audit, restored, err := openStorage(*dataDir, log)
 	if err != nil {
 		return err
 	}
@@ -91,7 +94,7 @@ func run() error {
 	return daemon.Run(ctx, daemon.Config{
 		ID: raft.ID(*id), Peers: peers,
 		PeerListener: peerLis, ClientListener: clientLis,
-		Storage: store, Restored: restored,
+		Storage: storage, Restored: restored, Audit: audit, SnapshotEvery: *snapshotEvery,
 		TickInterval: *tick, ElectionTicks: *electionTicks, HeartbeatTicks: *heartbeat,
 		PreVote: *preVote, CheckQuorum: *checkQuorum,
 		Logger: log,
@@ -108,20 +111,28 @@ func peerBindAddr(self, flag string) string {
 }
 
 // openStorage picks the storage backend. With a data directory it opens the
-// write-ahead log there and returns the state it recovered, so a restarted node
-// resumes with its term, vote and log. Without one the node keeps everything in
-// memory and a restart forgets it, which is only safe for experiments.
-func openStorage(dir string, log *slog.Logger) (node.Storage, raft.Restored, error) {
+// write-ahead log there and the audit store in its audit subdirectory, and
+// returns the state the log recovered, so a restarted node resumes with its
+// term, vote and log, and with every applied entry. Without one the node keeps
+// everything in memory and a restart forgets it, which is only safe for
+// experiments.
+func openStorage(dir string, log *slog.Logger) (node.Storage, store.Store, raft.Restored, error) {
 	if dir == "" {
 		log.Warn("no --data-dir: state is memory only and a restart loses it")
-		return &node.MemStorage{}, raft.Restored{}, nil
+		return &node.MemStorage{}, store.NewMem(), raft.Restored{}, nil
 	}
 	l, restored, err := wal.Open(dir)
 	if err != nil {
-		return nil, raft.Restored{}, fmt.Errorf("open %s: %w", dir, err)
+		return nil, nil, raft.Restored{}, fmt.Errorf("open %s: %w", dir, err)
 	}
-	log.Info("wal opened", "dir", dir, "entries", len(restored.Entries), "term", restored.HardState.Term)
-	return l, restored, nil
+	log.Info("wal opened", "dir", dir, "snapshot", restored.Snapshot.Index, "entries", len(restored.Entries), "term", restored.HardState.Term)
+	audit, err := store.Open(filepath.Join(dir, "audit"), store.Options{Logger: log})
+	if err != nil {
+		l.Close()
+		return nil, nil, raft.Restored{}, fmt.Errorf("open audit store in %s: %w", dir, err)
+	}
+	log.Info("audit store opened", "entries", audit.Len())
+	return l, audit, restored, nil
 }
 
 // parsePeers parses "1=host:port,2=host:port".

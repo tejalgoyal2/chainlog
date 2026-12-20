@@ -15,6 +15,26 @@ option go_package = "github.com/tejalgoyal2/chainlog/transport/pb;pb";
 // (collect, then send) that Raft's heartbeat-driven loop does not need.
 service Raft {
   rpc Peer(stream Message) returns (PeerAck);
+  // Fetch streams entries from the node's audit store, in order, for a node
+  // that has to catch up from a snapshot. The caller names the range it is
+  // missing, which it knows because it holds the entries before it: the leader
+  // sends only what is absent, not the whole log.
+  rpc Fetch(FetchRequest) returns (stream EntriesResponse);
+}
+
+message FetchRequest {
+  uint64 from_index = 1;
+  // The last index wanted, inclusive.
+  uint64 to_index = 2;
+}
+
+// Snapshot mirrors raft.Snapshot: the entry at index, and what the state
+// machine needs to continue from it.
+message Snapshot {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes hash = 3;
+  bytes meta = 4;
 }
 
 message PeerAck {}
@@ -37,6 +57,7 @@ enum MsgType {
   MSG_APP_RESP = 4;
   MSG_PRE_VOTE = 5;
   MSG_PRE_VOTE_RESP = 6;
+  MSG_SNAP = 7;
 }
 
 // Message mirrors raft.Message field for field, in the same order.
@@ -66,6 +87,9 @@ message Message {
   uint64 conflict_index = 15;
   uint64 conflict_term = 16;
   bool chain_fault = 17;
+
+  // MsgSnap.
+  Snapshot snap = 21;
 
   // Set on MsgApp and echoed on MsgAppResp while the leader is confirming its
   // leadership for ReadIndex. It is a round number, not request bytes: the
@@ -137,6 +161,12 @@ message StatusResponse {
   // Applied entries that repeated a request already applied. They stay in the
   // log and in length.
   uint64 duplicates = 11;
+  // Snapshots this node took, snapshots it installed from a leader, snapshot
+  // transfers that failed, and the index the Raft log starts after.
+  uint64 snapshots = 12;
+  uint64 installed = 13;
+  uint64 install_errors = 14;
+  uint64 snapshot_index = 15;
 }
 
 message VerifyRequest {}

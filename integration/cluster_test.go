@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/tejalgoyal2/chainlog/internal/daemon"
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 	"github.com/tejalgoyal2/chainlog/transport/pb"
 	"github.com/tejalgoyal2/chainlog/wal"
 )
@@ -45,9 +47,11 @@ type member struct {
 }
 
 type cluster struct {
-	members []*member
-	peers   map[raft.ID]string
-	leader  atomic.Int32 // index into members of the last known leader
+	// snapEvery is every node's SnapshotEvery; zero never compacts.
+	snapEvery uint64
+	members   []*member
+	peers     map[raft.ID]string
+	leader    atomic.Int32 // index into members of the last known leader
 }
 
 func listen(t testing.TB) net.Listener {
@@ -63,8 +67,11 @@ func listen(t testing.TB) net.Listener {
 var withPreVote = os.Getenv("CHAINLOG_NO_PREVOTE") == ""
 
 // newCluster starts size nodes and a client connection to each.
-func newCluster(t testing.TB, size int) *cluster {
-	c := &cluster{peers: map[raft.ID]string{}}
+func newCluster(t testing.TB, size int) *cluster { return newClusterWith(t, size, 0) }
+
+// newClusterWith is newCluster with compaction every snapEvery applied entries.
+func newClusterWith(t testing.TB, size int, snapEvery uint64) *cluster {
+	c := &cluster{peers: map[raft.ID]string{}, snapEvery: snapEvery}
 	for i := 1; i <= size; i++ {
 		m := &member{id: raft.ID(i), dir: t.TempDir(), peerLis: listen(t), clientLis: listen(t)}
 		m.peerAddr, m.clientAddr = m.peerLis.Addr().String(), m.clientLis.Addr().String()
@@ -92,9 +99,14 @@ func newCluster(t testing.TB, size int) *cluster {
 // listeners are reopened on the same addresses.
 func (c *cluster) start(t testing.TB, m *member) {
 	var err error
-	store, restored, err := wal.Open(m.dir)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storage, restored, err := wal.Open(m.dir)
 	if err != nil {
 		t.Fatalf("node %d: open wal: %v", m.id, err)
+	}
+	audit, err := store.Open(filepath.Join(m.dir, "audit"), store.Options{Logger: log})
+	if err != nil {
+		t.Fatalf("node %d: open audit store: %v", m.id, err)
 	}
 	if m.peerLis == nil {
 		if m.peerLis, err = relisten(m.peerAddr); err != nil {
@@ -109,10 +121,10 @@ func (c *cluster) start(t testing.TB, m *member) {
 	cfg := daemon.Config{
 		ID: m.id, Peers: c.peers,
 		PeerListener: m.peerLis, ClientListener: m.clientLis,
-		Storage: store, Restored: restored,
+		Storage: storage, Restored: restored, Audit: audit, SnapshotEvery: c.snapEvery,
 		TickInterval: tick, ElectionTicks: electionTicks, HeartbeatTicks: heartbeatTicks,
 		PreVote: withPreVote, CheckQuorum: withPreVote,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger: log,
 	}
 	m.peerLis, m.clientLis = nil, nil
 	go func() { m.done <- daemon.Run(ctx, cfg) }()

@@ -70,6 +70,48 @@ func (s *peerServer) Peer(stream pb.Raft_PeerServer) error {
 	}
 }
 
+// fetchBytes is roughly how much one Fetch response carries. Entries may be up
+// to node.MaxEntryData each, so a count alone could not keep a response under
+// the message limit.
+const fetchBytes = 1 << 20
+
+// Fetch streams the entries from req.FromIndex through req.ToIndex out of this
+// node's audit store. It is served from the store, not from the Raft log, so it
+// works for entries the log compacted long ago.
+func (s *peerServer) Fetch(req *pb.FetchRequest, stream pb.Raft_FetchServer) error {
+	ctx := stream.Context()
+	from, to := req.GetFromIndex(), req.GetToIndex()
+	if from == 0 || to < from {
+		return status.Error(codes.InvalidArgument, "bad range")
+	}
+	for from <= to {
+		ents, err := s.n.Entries(ctx, from, int(min(uint64(node.MaxEntriesPerRead), to-from+1)))
+		if err != nil {
+			return toStatus(ctx, err)
+		}
+		if len(ents) == 0 {
+			return status.Error(codes.OutOfRange, "the store ends before the range does")
+		}
+		for len(ents) > 0 {
+			size, k := 0, 0
+			for k < len(ents) && (k == 0 || size+len(ents[k].Data) <= fetchBytes) {
+				size += len(ents[k].Data) + 80
+				k++
+			}
+			out := &pb.EntriesResponse{Entries: make([]*pb.Entry, k)}
+			for i, e := range ents[:k] {
+				out.Entries[i] = &pb.Entry{Index: e.Index, Term: e.Term, Data: e.Data, PrevHash: e.PrevHash[:], Hash: e.Hash[:]}
+			}
+			if err := stream.Send(out); err != nil {
+				return err
+			}
+			from += uint64(k)
+			ents = ents[k:]
+		}
+	}
+	return nil
+}
+
 type clientServer struct {
 	pb.UnimplementedClientServer
 	n *node.Node
@@ -105,6 +147,8 @@ func (s *clientServer) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.Sta
 		Commit: st.Commit, Applied: st.Applied, LastIndex: st.LastIndex,
 		ChainRejects: uint64(st.ChainRejects), Length: st.Length, HeadHash: st.Head[:],
 		Duplicates: st.Duplicates,
+		Snapshots:  st.Snapshots, Installed: st.Installed, InstallErrors: st.InstallErrors,
+		SnapshotIndex: st.SnapshotIndex,
 	}, nil
 }
 

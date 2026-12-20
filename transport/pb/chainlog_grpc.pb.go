@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Raft_Peer_FullMethodName = "/chainlog.v1.Raft/Peer"
+	Raft_Peer_FullMethodName  = "/chainlog.v1.Raft/Peer"
+	Raft_Fetch_FullMethodName = "/chainlog.v1.Raft/Fetch"
 )
 
 // RaftClient is the client API for Raft service.
@@ -37,6 +38,11 @@ const (
 // (collect, then send) that Raft's heartbeat-driven loop does not need.
 type RaftClient interface {
 	Peer(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[Message, PeerAck], error)
+	// Fetch streams entries from the node's audit store, in order, for a node
+	// that has to catch up from a snapshot. The caller names the range it is
+	// missing, which it knows because it holds the entries before it: the leader
+	// sends only what is absent, not the whole log.
+	Fetch(ctx context.Context, in *FetchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EntriesResponse], error)
 }
 
 type raftClient struct {
@@ -60,6 +66,25 @@ func (c *raftClient) Peer(ctx context.Context, opts ...grpc.CallOption) (grpc.Cl
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Raft_PeerClient = grpc.ClientStreamingClient[Message, PeerAck]
 
+func (c *raftClient) Fetch(ctx context.Context, in *FetchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EntriesResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Raft_ServiceDesc.Streams[1], Raft_Fetch_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[FetchRequest, EntriesResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Raft_FetchClient = grpc.ServerStreamingClient[EntriesResponse]
+
 // RaftServer is the server API for Raft service.
 // All implementations must embed UnimplementedRaftServer
 // for forward compatibility.
@@ -75,6 +100,11 @@ type Raft_PeerClient = grpc.ClientStreamingClient[Message, PeerAck]
 // (collect, then send) that Raft's heartbeat-driven loop does not need.
 type RaftServer interface {
 	Peer(grpc.ClientStreamingServer[Message, PeerAck]) error
+	// Fetch streams entries from the node's audit store, in order, for a node
+	// that has to catch up from a snapshot. The caller names the range it is
+	// missing, which it knows because it holds the entries before it: the leader
+	// sends only what is absent, not the whole log.
+	Fetch(*FetchRequest, grpc.ServerStreamingServer[EntriesResponse]) error
 	mustEmbedUnimplementedRaftServer()
 }
 
@@ -87,6 +117,9 @@ type UnimplementedRaftServer struct{}
 
 func (UnimplementedRaftServer) Peer(grpc.ClientStreamingServer[Message, PeerAck]) error {
 	return status.Errorf(codes.Unimplemented, "method Peer not implemented")
+}
+func (UnimplementedRaftServer) Fetch(*FetchRequest, grpc.ServerStreamingServer[EntriesResponse]) error {
+	return status.Errorf(codes.Unimplemented, "method Fetch not implemented")
 }
 func (UnimplementedRaftServer) mustEmbedUnimplementedRaftServer() {}
 func (UnimplementedRaftServer) testEmbeddedByValue()              {}
@@ -116,6 +149,17 @@ func _Raft_Peer_Handler(srv interface{}, stream grpc.ServerStream) error {
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Raft_PeerServer = grpc.ClientStreamingServer[Message, PeerAck]
 
+func _Raft_Fetch_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(FetchRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(RaftServer).Fetch(m, &grpc.GenericServerStream[FetchRequest, EntriesResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Raft_FetchServer = grpc.ServerStreamingServer[EntriesResponse]
+
 // Raft_ServiceDesc is the grpc.ServiceDesc for Raft service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -128,6 +172,11 @@ var Raft_ServiceDesc = grpc.ServiceDesc{
 			StreamName:    "Peer",
 			Handler:       _Raft_Peer_Handler,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "Fetch",
+			Handler:       _Raft_Fetch_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "chainlog.proto",

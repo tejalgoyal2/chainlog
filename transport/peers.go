@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -116,15 +118,7 @@ func (p *Peers) Dropped(id raft.ID) uint64 {
 // stayed unreachable for that long, or was reached at the address of whoever
 // had taken its old one.
 func (pr *peer) run(ctx context.Context, dial func(context.Context, string) (net.Conn, error), log *slog.Logger) {
-	conn, err := grpc.NewClient("passthrough:///"+pr.addr,
-		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, addr) }),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithConnectParams(grpc.ConnectParams{
-			Backoff:           backoff.Config{BaseDelay: reconnectBase, Multiplier: 1.6, Jitter: 0.2, MaxDelay: reconnectMax},
-			MinConnectTimeout: time.Second,
-		}),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 3 * time.Second, PermitWithoutStream: true}),
-	)
+	conn, err := dialPeer(pr.addr, dial)
 	if err != nil {
 		log.Error("bad peer address", "err", err)
 		return
@@ -151,6 +145,68 @@ func (pr *peer) run(ctx context.Context, dial func(context.Context, string) (net
 		}
 		delay = min(delay*2, reconnectMax)
 	}
+}
+
+// dialPeer makes a client connection to addr that resolves its name on every
+// connection attempt.
+func dialPeer(addr string, dial func(context.Context, string) (net.Conn, error)) (*grpc.ClientConn, error) {
+	return grpc.NewClient("passthrough:///"+addr,
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, addr) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: reconnectBase, Multiplier: 1.6, Jitter: 0.2, MaxDelay: reconnectMax},
+			MinConnectTimeout: time.Second,
+		}),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 3 * time.Second, PermitWithoutStream: true}),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxRecvMsgSize)),
+	)
+}
+
+// Fetch implements node.Fetcher: it opens a call to the node that sent the
+// snapshot and hands the entries it streams back to fn, a response at a time.
+// The call has its own connection, so a large transfer does not queue behind
+// raft messages on the peer stream.
+func (p *Peers) Fetch(ctx context.Context, from raft.ID, lo, hi uint64, fn func([]raft.Entry) error) error {
+	pr, ok := p.peers[from]
+	if !ok {
+		return fmt.Errorf("transport: no address for node %d", from)
+	}
+	conn, err := dialPeer(pr.addr, p.dial)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := pb.NewRaftClient(conn).Fetch(ctx, &pb.FetchRequest{FromIndex: lo, ToIndex: hi})
+	if err != nil {
+		return err
+	}
+	for next := lo; next <= hi; {
+		resp, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		batch := make([]raft.Entry, len(resp.GetEntries()))
+		for i, e := range resp.GetEntries() {
+			re := raft.Entry{Index: e.GetIndex(), Term: e.GetTerm(), Data: e.GetData()}
+			if re.PrevHash, err = toHash(e.GetPrevHash()); err != nil {
+				return err
+			}
+			if re.Hash, err = toHash(e.GetHash()); err != nil {
+				return err
+			}
+			batch[i] = re
+		}
+		if len(batch) == 0 {
+			return errors.New("transport: the peer sent an empty batch")
+		}
+		if err := fn(batch); err != nil {
+			return err
+		}
+		next += uint64(len(batch))
+	}
+	return nil
 }
 
 // stream opens one stream and sends until it breaks or ctx ends.

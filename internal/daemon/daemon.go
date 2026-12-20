@@ -14,6 +14,7 @@ import (
 
 	"github.com/tejalgoyal2/chainlog/node"
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 	"github.com/tejalgoyal2/chainlog/transport"
 )
 
@@ -30,6 +31,10 @@ type Config struct {
 
 	Storage  node.Storage
 	Restored raft.Restored
+	// Audit is the store of applied entries; nil means in memory.
+	Audit store.Store
+	// SnapshotEvery is node.Config.SnapshotEvery.
+	SnapshotEvery uint64
 
 	TickInterval   time.Duration
 	ElectionTicks  int
@@ -60,11 +65,15 @@ func Run(ctx context.Context, cfg Config) error {
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
 		PreVote: cfg.PreVote, CheckQuorum: cfg.CheckQuorum,
 		Storage: cfg.Storage, Restored: cfg.Restored, Transport: peers, Logger: cfg.Logger,
+		Audit: cfg.Audit, SnapshotEvery: cfg.SnapshotEvery, Fetcher: peers,
 	})
 	if err != nil {
 		cfg.PeerListener.Close()
 		cfg.ClientListener.Close()
 		cfg.Storage.Close()
+		if cfg.Audit != nil {
+			cfg.Audit.Close()
+		}
 		return err
 	}
 

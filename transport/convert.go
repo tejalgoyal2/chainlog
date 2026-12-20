@@ -16,6 +16,7 @@ var msgTypeToPB = map[raft.MsgType]pb.MsgType{
 	raft.MsgAppResp:     pb.MsgType_MSG_APP_RESP,
 	raft.MsgPreVote:     pb.MsgType_MSG_PRE_VOTE,
 	raft.MsgPreVoteResp: pb.MsgType_MSG_PRE_VOTE_RESP,
+	raft.MsgSnap:        pb.MsgType_MSG_SNAP,
 }
 
 var msgTypeFromPB = map[pb.MsgType]raft.MsgType{
@@ -25,6 +26,7 @@ var msgTypeFromPB = map[pb.MsgType]raft.MsgType{
 	pb.MsgType_MSG_APP_RESP:      raft.MsgAppResp,
 	pb.MsgType_MSG_PRE_VOTE:      raft.MsgPreVote,
 	pb.MsgType_MSG_PRE_VOTE_RESP: raft.MsgPreVoteResp,
+	pb.MsgType_MSG_SNAP:          raft.MsgSnap,
 }
 
 // toPB converts a raft message to its wire form. Entry data is not copied: the
@@ -48,6 +50,9 @@ func toPB(m raft.Message) *pb.Message {
 		ConflictTerm:  m.ConflictTerm,
 		ChainFault:    m.ChainFault,
 		ReadRound:     m.ReadRound,
+	}
+	if m.Type == raft.MsgSnap {
+		out.Snap = &pb.Snapshot{Index: m.Snap.Index, Term: m.Snap.Term, Hash: m.Snap.Hash[:], Meta: m.Snap.Meta}
 	}
 	if len(m.Entries) > 0 {
 		out.Entries = make([]*pb.Entry, len(m.Entries))
@@ -90,6 +95,12 @@ func fromPB(m *pb.Message) (raft.Message, error) {
 	var err error
 	if out.PrevHash, err = toHash(m.GetPrevHash()); err != nil {
 		return raft.Message{}, err
+	}
+	if sn := m.GetSnap(); sn != nil {
+		out.Snap = raft.Snapshot{Index: sn.GetIndex(), Term: sn.GetTerm(), Meta: sn.GetMeta()}
+		if out.Snap.Hash, err = toHash(sn.GetHash()); err != nil {
+			return raft.Message{}, err
+		}
 	}
 	if n := len(m.GetEntries()); n > 0 {
 		out.Entries = make([]raft.Entry, n)
