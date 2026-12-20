@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +57,10 @@ func listen(t testing.TB) net.Listener {
 	}
 	return l
 }
+
+// withPreVote is chainlogd's default. CHAINLOG_NO_PREVOTE=1 turns pre-vote and
+// CheckQuorum off, which TestMeasure uses to compare failover.
+var withPreVote = os.Getenv("CHAINLOG_NO_PREVOTE") == ""
 
 // newCluster starts size nodes and a client connection to each.
 func newCluster(t testing.TB, size int) *cluster {
@@ -106,7 +111,7 @@ func (c *cluster) start(t testing.TB, m *member) {
 		PeerListener: m.peerLis, ClientListener: m.clientLis,
 		Storage: store, Restored: restored,
 		TickInterval: tick, ElectionTicks: electionTicks, HeartbeatTicks: heartbeatTicks,
-		PreVote: true, CheckQuorum: true,
+		PreVote: withPreVote, CheckQuorum: withPreVote,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	m.peerLis, m.clientLis = nil, nil
