@@ -5,16 +5,13 @@
 # "client" carries the published client ports, so the driver on the host can
 # still reach a node that is cut off from its peers, as a real client can.
 # gw_priority makes the client network the one Docker publishes ports through.
-# The client network gives every node a fixed address: Docker Desktop kept
-# forwarding a published port to an address that a restarted container no
-# longer had, so the host port of one node reached another.
 #
 # Every node has a fixed address on both networks, and the driver reattaches a
-# node with the same address. Without that, Docker hands a freed address to
-# whichever node reconnects next, and Docker Desktop kept forwarding a node's
-# published port to the old address: the host port of one node then answered as
-# another until the container restarted. The two address-change bugs this found
-# in chainlogd are in BUGS.md.
+# node with the same address. With addresses left to Docker, a node that rejoined
+# the peer network could come back at a different one, and then the host port of
+# one node sometimes answered as another until the container restarted (Docker
+# Desktop 29.6.1). Fixed addresses made that stop; I have not found why it
+# happened. The address-change bugs this exposed in chainlogd are in BUGS.md.
 #
 # Data lives in named volumes, not bind mounts, so fsync goes to the Linux VM's
 # disk and not through a macOS file-sharing layer.
