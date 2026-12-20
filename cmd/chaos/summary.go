@@ -12,49 +12,53 @@ import (
 
 // summary is the run's result, printed and saved as JSON.
 type summary struct {
-	Seed             uint64   `json:"seed"`
-	DurationSeconds  float64  `json:"duration_seconds"`
-	Operations       int      `json:"operations"`
-	AppendsAcked     int      `json:"appends_acknowledged"`
-	Reads            int      `json:"reads"`
-	Kills            int      `json:"kills"`
-	LeaderKills      int      `json:"leader_kills"`
-	Pauses           int      `json:"pauses"`
-	LeaderPauses     int      `json:"leader_pauses"`
-	Isolations       int      `json:"isolations"`
-	Splits           int      `json:"splits"`
-	MajorityLosses   int      `json:"majority_losses"`
-	FaultErrors      int      `json:"fault_command_errors"`
-	LogLength        uint64   `json:"final_log_length"`
-	AcksChecked      int      `json:"acks_checked"`
-	LostWrites       int      `json:"lost_acknowledged_writes"`
-	ExtraEntries     uint64   `json:"extra_log_entries_from_retries"`
-	AppliedTwice     int      `json:"requests_applied_twice"`
-	VerifyFailures   int      `json:"verify_failures"`
-	PendingOps       int      `json:"pending_operations"`
-	PortMismatches   int      `json:"docker_port_mismatches"`
-	Windows          int      `json:"windows"`
-	WindowsOK        int      `json:"windows_linearizable"`
-	WindowsUnknown   int      `json:"windows_inconclusive"`
-	WindowsIllegal   int      `json:"windows_not_linearizable"`
-	LargestWindow    int      `json:"largest_window_operations"`
-	FullChecked      bool     `json:"full_history_checked"`
-	FullResult       string   `json:"full_history_result,omitempty"`
-	FailoverSamples  int      `json:"failover_samples"`
-	FailoverFailed   int      `json:"failover_without_success"`
-	FailoverP50ms    float64  `json:"failover_p50_ms"`
-	FailoverP90ms    float64  `json:"failover_p90_ms"`
-	FailoverP99ms    float64  `json:"failover_p99_ms"`
-	FailoverMaxms    float64  `json:"failover_max_ms"`
-	KillCmdP50ms     float64  `json:"docker_kill_command_p50_ms"`
-	FailoverAllMs    []int64  `json:"failover_all_ms"`
-	FirstTerm        uint64   `json:"first_term"`
-	FinalHighestTerm uint64   `json:"final_highest_term"`
-	MaxTermSeen      uint64   `json:"max_term_seen"`
-	LeaderTermsSeen  int      `json:"leader_terms_seen"`
-	LeaderTermsInLog int      `json:"leader_terms_in_log"`
-	Problems         []string `json:"problems"`
-	LinearizableText string   `json:"linearizability"`
+	Seed               uint64   `json:"seed"`
+	DurationSeconds    float64  `json:"duration_seconds"`
+	Operations         int      `json:"operations"`
+	AppendsAcked       int      `json:"appends_acknowledged"`
+	Reads              int      `json:"reads"`
+	Kills              int      `json:"kills"`
+	LeaderKills        int      `json:"leader_kills"`
+	Pauses             int      `json:"pauses"`
+	LeaderPauses       int      `json:"leader_pauses"`
+	Isolations         int      `json:"isolations"`
+	Splits             int      `json:"splits"`
+	MajorityLosses     int      `json:"majority_losses"`
+	FaultErrors        int      `json:"fault_command_errors"`
+	LogLength          uint64   `json:"final_log_length"`
+	AcksChecked        int      `json:"acks_checked"`
+	LostWrites         int      `json:"lost_acknowledged_writes"`
+	ExtraEntries       uint64   `json:"extra_log_entries_from_retries"`
+	AppliedTwice       int      `json:"requests_applied_twice"`
+	VerifyFailures     int      `json:"verify_failures"`
+	PendingOps         int      `json:"pending_operations"`
+	PortMismatches     int      `json:"docker_port_mismatches"`
+	Windows            int      `json:"windows"`
+	WindowsOK          int      `json:"windows_linearizable"`
+	WindowsUnknown     int      `json:"windows_inconclusive"`
+	WindowsIllegal     int      `json:"windows_not_linearizable"`
+	LargestWindow      int      `json:"largest_window_operations"`
+	FullChecked        bool     `json:"full_history_checked"`
+	FullResult         string   `json:"full_history_result,omitempty"`
+	FailoverSamples    int      `json:"failover_samples"`
+	FailoverFailed     int      `json:"failover_without_success"`
+	FailoverP50ms      float64  `json:"failover_p50_ms"`
+	FailoverP90ms      float64  `json:"failover_p90_ms"`
+	FailoverP99ms      float64  `json:"failover_p99_ms"`
+	FailoverMaxms      float64  `json:"failover_max_ms"`
+	KillCmdP50ms       float64  `json:"docker_kill_command_p50_ms"`
+	FailoverAllMs      []int64  `json:"failover_all_ms"`
+	FirstTerm          uint64   `json:"first_term"`
+	FinalHighestTerm   uint64   `json:"final_highest_term"`
+	MaxTermSeen        uint64   `json:"max_term_seen"`
+	LeaderTermsSeen    int      `json:"leader_terms_seen"`
+	LeaderTermsInLog   int      `json:"leader_terms_in_log"`
+	SnapshotsTaken     int      `json:"snapshots_taken"`
+	SnapshotsInstalled int      `json:"snapshots_installed"`
+	InstallFailures    int      `json:"snapshot_transfer_failures"`
+	SnapshotIndexes    []uint64 `json:"final_snapshot_index_per_node"`
+	Problems           []string `json:"problems"`
+	LinearizableText   string   `json:"linearizability"`
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
@@ -101,6 +105,8 @@ func summarize(seed uint64, dur time.Duration, workers []*worker, st *stats, fl 
 	fo.mu.Unlock()
 	s.FirstTerm, s.MaxTermSeen, s.LeaderTermsSeen = tw.snapshot()
 	s.FinalHighestTerm, s.LeaderTermsInLog = res.finalTerm, len(res.logTerms)
+	s.SnapshotsTaken, s.SnapshotsInstalled, s.InstallFailures = res.snapshotsTaken, res.snapshotsInstalled, res.installFailures
+	s.SnapshotIndexes = res.snapshotIndexes
 	s.Problems = res.problems
 	switch {
 	case res.windowsIllegal > 0 || (res.fullChecked && res.fullResult == porcupine.Illegal):
@@ -134,6 +140,8 @@ func (s summary) text() string {
 	row("requests applied twice", s.AppliedTwice)
 	row("extra entries from racing retries", fmt.Sprintf("%d (marked duplicate, never applied)", s.ExtraEntries))
 	row("verify failures", s.VerifyFailures)
+	row("snapshots taken / installed", fmt.Sprintf("%d / %d (%d transfers failed)", s.SnapshotsTaken, s.SnapshotsInstalled, s.InstallFailures))
+	row("Raft log starts after (per node)", s.SnapshotIndexes)
 	row("operations left pending", s.PendingOps)
 	row("docker port answered as another node", s.PortMismatches)
 	row("history windows", fmt.Sprintf("%d (%d ok, %d inconclusive, %d illegal; largest %d operations)", s.Windows, s.WindowsOK, s.WindowsUnknown, s.WindowsIllegal, s.LargestWindow))

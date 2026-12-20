@@ -218,6 +218,7 @@ func run() error {
 	if c != nil {
 		checkAcks(c, clientIDs, ids, workers, fo, res)
 		checkNodes(cctx, cl, res)
+		countSnapshots(cctx, cl, res)
 		epochs := int(g.epoch.Load()) + 1
 		ws = buildWindows(c, workers, epochs, res)
 		checkWindows(ws, *linTimeout, runDir, res)

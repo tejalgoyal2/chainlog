@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,25 +26,29 @@ import (
 type result struct {
 	problems []string
 
-	nodesAgree        bool
-	logLength         uint64
-	acksChecked       int
-	lostWrites        int
-	extraEntries      uint64 // log entries that repeat a request already applied; they are marked, not applied
-	appliedTwice      int
-	verifyFailures    int
-	chainRejects      uint64
-	windows           int
-	windowsOK         int
-	windowsUnknown    int
-	windowsIllegal    int
-	fullChecked       bool
-	fullResult        porcupine.CheckResult
-	pendingOps        int
-	portMismatches    int             // Status answers from a node other than the port's own: Docker, not chainlog
-	logTerms          map[uint64]bool // the terms of the entries in the final log
-	finalTerm         uint64          // the highest term any node reports after the run
-	failedWindowFiles []string
+	nodesAgree         bool
+	logLength          uint64
+	acksChecked        int
+	lostWrites         int
+	extraEntries       uint64 // log entries that repeat a request already applied; they are marked, not applied
+	appliedTwice       int
+	verifyFailures     int
+	chainRejects       uint64
+	windows            int
+	windowsOK          int
+	windowsUnknown     int
+	windowsIllegal     int
+	fullChecked        bool
+	fullResult         porcupine.CheckResult
+	pendingOps         int
+	portMismatches     int             // Status answers from a node other than the port's own: Docker, not chainlog
+	logTerms           map[uint64]bool // the terms of the entries in the final log
+	finalTerm          uint64          // the highest term any node reports after the run
+	snapshotsTaken     int             // log compactions, counted from the nodes' logs, across restarts
+	snapshotsInstalled int             // snapshots a node adopted from a leader
+	installFailures    int             // snapshot transfers that failed or were refused
+	snapshotIndexes    []uint64        // the index each node's Raft log starts after at the end
+	failedWindowFiles  []string
 }
 
 func (r *result) problem(format string, args ...any) {
@@ -435,5 +440,33 @@ func checkFull(ws []windowOps, timeout time.Duration, res *result) {
 	res.fullResult = lincheck.CheckFrom(lincheck.Start{Unordered: true}, all, timeout)
 	if res.fullResult != porcupine.Ok {
 		res.problem("full-history check: %v", res.fullResult)
+	}
+}
+
+// countSnapshots counts, from each container's log, how many snapshots the node
+// took and installed. The nodes' own counters start again at zero when a node
+// is killed, but a container's log keeps everything it printed since it was
+// created, across restarts. It also records where each node's Raft log starts
+// at the end, which is above zero only if compaction ran.
+func countSnapshots(ctx context.Context, cl *cluster, res *result) {
+	for _, n := range cl.nodes {
+		out, err := docker(ctx, "logs", n.container)
+		if err != nil {
+			res.problem("reading the log of node %d: %v", n.id, err)
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			switch {
+			case strings.Contains(line, "msg=snapshot "):
+				res.snapshotsTaken++
+			case strings.Contains(line, `msg="snapshot installed"`):
+				res.snapshotsInstalled++
+			case strings.Contains(line, `msg="snapshot transfer failed"`), strings.Contains(line, "refusing the snapshot"):
+				res.installFailures++
+			}
+		}
+	}
+	for _, st := range cl.statuses(ctx, 2*time.Second) {
+		res.snapshotIndexes = append(res.snapshotIndexes, st.SnapshotIndex)
 	}
 }

@@ -13,6 +13,11 @@
 # Desktop 29.6.1). Fixed addresses made that stop; I have not found why it
 # happened. The address-change bugs this exposed in chainlogd are in BUGS.md.
 #
+# Each node compacts its log once 200 entries are applied past its last
+# snapshot (SNAPSHOT_EVERY overrides it; chainlogd's own default is 10000), so a
+# run takes many snapshots and a node that was killed or cut off for a while
+# comes back through InstallSnapshot.
+#
 # Data lives in named volumes, not bind mounts, so fsync goes to the Linux VM's
 # disk and not through a macOS file-sharing layer.
 name: chainlog
@@ -33,6 +38,7 @@ services:
       - --client-addr=0.0.0.0:8000
       - --peer-listen=0.0.0.0:7000
       - --data-dir=/data
+      - --snapshot-every=${SNAPSHOT_EVERY:-200}
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
@@ -54,6 +60,7 @@ services:
       - --client-addr=0.0.0.0:8000
       - --peer-listen=0.0.0.0:7000
       - --data-dir=/data
+      - --snapshot-every=${SNAPSHOT_EVERY:-200}
     ports:
       - "127.0.0.1:8002:8000"
     volumes:
@@ -75,6 +82,7 @@ services:
       - --client-addr=0.0.0.0:8000
       - --peer-listen=0.0.0.0:7000
       - --data-dir=/data
+      - --snapshot-every=${SNAPSHOT_EVERY:-200}
     ports:
       - "127.0.0.1:8003:8000"
     volumes:
@@ -96,6 +104,7 @@ services:
       - --client-addr=0.0.0.0:8000
       - --peer-listen=0.0.0.0:7000
       - --data-dir=/data
+      - --snapshot-every=${SNAPSHOT_EVERY:-200}
     ports:
       - "127.0.0.1:8004:8000"
     volumes:
@@ -117,6 +126,7 @@ services:
       - --client-addr=0.0.0.0:8000
       - --peer-listen=0.0.0.0:7000
       - --data-dir=/data
+      - --snapshot-every=${SNAPSHOT_EVERY:-200}
     ports:
       - "127.0.0.1:8005:8000"
     volumes:
