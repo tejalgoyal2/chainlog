@@ -54,6 +54,18 @@ func Digest(prev raft.Hash, cmd uint64) raft.Hash {
 	return sha256.Sum256(b[:])
 }
 
+// SetDigest is Digest for a model that ignores order: it XORs in the SHA-256 of
+// the command id, so the digest depends only on which commands were applied.
+func SetDigest(prev raft.Hash, cmd uint64) raft.Hash {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], cmd)
+	h := sha256.Sum256(b[:])
+	for i := range prev {
+		prev[i] ^= h[i]
+	}
+	return prev
+}
+
 // The sequential specification of the audit log, as Porcupine sees it.
 //
 // State is the committed prefix reduced to what a client can observe: how many
@@ -83,8 +95,39 @@ type modelOutput struct {
 	head   raft.Hash
 }
 
-var model = porcupine.Model{
-	Init: func() interface{} { return logState{} },
+// Start is the state a history begins in: the commands already in the log and
+// their digest. The zero value is an empty log. A checker that splits a long
+// history at a point where no operation is in flight begins each part where
+// the previous one ended.
+//
+// Unordered selects the set model: the state's digest is built with SetDigest,
+// so permutations of concurrent appends reach the same state and Porcupine can
+// merge them. That makes long histories with many concurrent clients cheap to
+// check, but the model then no longer notices appends that took effect in an
+// order real time forbids. A caller that uses it must check that order itself.
+// The callers' Read heads must be built with the matching digest function.
+type Start struct {
+	Length    int
+	Head      raft.Hash
+	Unordered bool
+}
+
+func newModel(start Start) porcupine.Model {
+	m := baseModel
+	m.Init = func() interface{} { return logState{n: start.Length, d: start.Head} }
+	if start.Unordered {
+		m.Step = func(state, input, output interface{}) (bool, interface{}) {
+			s, in, out := state.(logState), input.(modelInput), output.(modelOutput)
+			if in.kind == Append {
+				return true, logState{n: s.n + 1, d: SetDigest(s.d, in.cmd)}
+			}
+			return out.length == s.n && out.head == s.d, s
+		}
+	}
+	return m
+}
+
+var baseModel = porcupine.Model{
 	Step: func(state, input, output interface{}) (bool, interface{}) {
 		s, in, out := state.(logState), input.(modelInput), output.(modelOutput)
 		if in.kind == Append {
@@ -134,13 +177,23 @@ func operations(h []Op) []porcupine.Operation {
 // pass. Pending appends have an infinite return time, so Porcupine may place
 // them anywhere after their call, or leave them out.
 func Check(h []Op, timeout time.Duration) porcupine.CheckResult {
-	return porcupine.CheckOperationsTimeout(model, operations(h), timeout)
+	return CheckFrom(Start{}, h, timeout)
+}
+
+// CheckFrom is Check for a history that begins in start instead of an empty
+// log.
+func CheckFrom(start Start, h []Op, timeout time.Duration) porcupine.CheckResult {
+	return porcupine.CheckOperationsTimeout(newModel(start), operations(h), timeout)
 }
 
 // Visualize checks the history again, keeping the data Porcupine needs, and
 // writes its interactive HTML view to w. It is slower than Check, so it is
 // meant for histories that already failed.
-func Visualize(h []Op, w io.Writer) error {
-	_, info := porcupine.CheckOperationsVerbose(model, operations(h), 0)
-	return porcupine.Visualize(model, info, w)
+func Visualize(h []Op, w io.Writer) error { return VisualizeFrom(Start{}, h, w) }
+
+// VisualizeFrom is Visualize for a history that begins in start.
+func VisualizeFrom(start Start, h []Op, w io.Writer) error {
+	m := newModel(start)
+	_, info := porcupine.CheckOperationsVerbose(m, operations(h), 0)
+	return porcupine.Visualize(m, info, w)
 }
