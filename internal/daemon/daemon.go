@@ -34,6 +34,8 @@ type Config struct {
 	TickInterval   time.Duration
 	ElectionTicks  int
 	HeartbeatTicks int
+	PreVote        bool
+	CheckQuorum    bool
 
 	Logger *slog.Logger
 }
@@ -56,6 +58,7 @@ func Run(ctx context.Context, cfg Config) error {
 	n, err := node.New(node.Config{
 		ID: cfg.ID, Peers: members,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
+		PreVote: cfg.PreVote, CheckQuorum: cfg.CheckQuorum,
 		Storage: cfg.Storage, Restored: cfg.Restored, Transport: peers, Logger: cfg.Logger,
 	})
 	if err != nil {

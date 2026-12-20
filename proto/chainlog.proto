@@ -35,6 +35,8 @@ enum MsgType {
   MSG_VOTE_RESP = 2;
   MSG_APP = 3;
   MSG_APP_RESP = 4;
+  MSG_PRE_VOTE = 5;
+  MSG_PRE_VOTE_RESP = 6;
 }
 
 // Message mirrors raft.Message field for field, in the same order.
@@ -44,7 +46,7 @@ message Message {
   uint64 to = 3;
   uint64 term = 4;
 
-  // MsgVote.
+  // MsgVote and MsgPreVote.
   uint64 last_log_index = 5;
   uint64 last_log_term = 6;
 
@@ -55,7 +57,7 @@ message Message {
   repeated Entry entries = 10;
   uint64 leader_commit = 11;
 
-  // MsgVoteResp.
+  // MsgVoteResp and MsgPreVoteResp.
   bool granted = 12;
 
   // MsgAppResp.

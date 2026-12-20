@@ -30,6 +30,8 @@ const (
 	MsgType_MSG_VOTE_RESP        MsgType = 2
 	MsgType_MSG_APP              MsgType = 3
 	MsgType_MSG_APP_RESP         MsgType = 4
+	MsgType_MSG_PRE_VOTE         MsgType = 5
+	MsgType_MSG_PRE_VOTE_RESP    MsgType = 6
 )
 
 // Enum value maps for MsgType.
@@ -40,6 +42,8 @@ var (
 		2: "MSG_VOTE_RESP",
 		3: "MSG_APP",
 		4: "MSG_APP_RESP",
+		5: "MSG_PRE_VOTE",
+		6: "MSG_PRE_VOTE_RESP",
 	}
 	MsgType_value = map[string]int32{
 		"MSG_TYPE_UNSPECIFIED": 0,
@@ -47,6 +51,8 @@ var (
 		"MSG_VOTE_RESP":        2,
 		"MSG_APP":              3,
 		"MSG_APP_RESP":         4,
+		"MSG_PRE_VOTE":         5,
+		"MSG_PRE_VOTE_RESP":    6,
 	}
 )
 
@@ -197,7 +203,7 @@ type Message struct {
 	From  uint64                 `protobuf:"varint,2,opt,name=from,proto3" json:"from,omitempty"`
 	To    uint64                 `protobuf:"varint,3,opt,name=to,proto3" json:"to,omitempty"`
 	Term  uint64                 `protobuf:"varint,4,opt,name=term,proto3" json:"term,omitempty"`
-	// MsgVote.
+	// MsgVote and MsgPreVote.
 	LastLogIndex uint64 `protobuf:"varint,5,opt,name=last_log_index,json=lastLogIndex,proto3" json:"last_log_index,omitempty"`
 	LastLogTerm  uint64 `protobuf:"varint,6,opt,name=last_log_term,json=lastLogTerm,proto3" json:"last_log_term,omitempty"`
 	// MsgApp.
@@ -206,7 +212,7 @@ type Message struct {
 	PrevHash     []byte   `protobuf:"bytes,9,opt,name=prev_hash,json=prevHash,proto3" json:"prev_hash,omitempty"`
 	Entries      []*Entry `protobuf:"bytes,10,rep,name=entries,proto3" json:"entries,omitempty"`
 	LeaderCommit uint64   `protobuf:"varint,11,opt,name=leader_commit,json=leaderCommit,proto3" json:"leader_commit,omitempty"`
-	// MsgVoteResp.
+	// MsgVoteResp and MsgPreVoteResp.
 	Granted bool `protobuf:"varint,12,opt,name=granted,proto3" json:"granted,omitempty"`
 	// MsgAppResp.
 	Success       bool   `protobuf:"varint,13,opt,name=success,proto3" json:"success,omitempty"`
@@ -1043,13 +1049,15 @@ const file_chainlog_proto_rawDesc = "" +
 	"from_index\x18\x01 \x01(\x04R\tfromIndex\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\rR\x05limit\"?\n" +
 	"\x0fEntriesResponse\x12,\n" +
-	"\aentries\x18\x01 \x03(\v2\x12.chainlog.v1.EntryR\aentries*c\n" +
+	"\aentries\x18\x01 \x03(\v2\x12.chainlog.v1.EntryR\aentries*\x8c\x01\n" +
 	"\aMsgType\x12\x18\n" +
 	"\x14MSG_TYPE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bMSG_VOTE\x10\x01\x12\x11\n" +
 	"\rMSG_VOTE_RESP\x10\x02\x12\v\n" +
 	"\aMSG_APP\x10\x03\x12\x10\n" +
-	"\fMSG_APP_RESP\x10\x042<\n" +
+	"\fMSG_APP_RESP\x10\x04\x12\x10\n" +
+	"\fMSG_PRE_VOTE\x10\x05\x12\x15\n" +
+	"\x11MSG_PRE_VOTE_RESP\x10\x062<\n" +
 	"\x04Raft\x124\n" +
 	"\x04Peer\x12\x14.chainlog.v1.Message\x1a\x14.chainlog.v1.PeerAck(\x012\xd4\x02\n" +
 	"\x06Client\x12A\n" +

@@ -106,6 +106,7 @@ func (c *cluster) start(t testing.TB, m *member) {
 		PeerListener: m.peerLis, ClientListener: m.clientLis,
 		Storage: store, Restored: restored,
 		TickInterval: tick, ElectionTicks: electionTicks, HeartbeatTicks: heartbeatTicks,
+		PreVote: true, CheckQuorum: true,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	m.peerLis, m.clientLis = nil, nil

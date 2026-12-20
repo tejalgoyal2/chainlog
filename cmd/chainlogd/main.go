@@ -47,6 +47,8 @@ func run() error {
 		tick          = flag.Duration("tick", 10*time.Millisecond, "length of one raft tick")
 		electionTicks = flag.Int("election-ticks", 30, "ticks without a leader before a follower campaigns (timeout is randomised up to twice this)")
 		heartbeat     = flag.Int("heartbeat-ticks", 3, "ticks between leader heartbeats")
+		preVote       = flag.Bool("pre-vote", true, "ask the others before campaigning, so a node that was cut off does not raise the term (every node of a cluster should use the same setting)")
+		checkQuorum   = flag.Bool("check-quorum", true, "a leader steps down when a majority has not answered it for an election timeout, and nodes that recently heard from a leader ignore vote requests")
 		debug         = flag.Bool("debug", false, "log at debug level")
 	)
 	flag.Parse()
@@ -91,6 +93,7 @@ func run() error {
 		PeerListener: peerLis, ClientListener: clientLis,
 		Storage: store, Restored: restored,
 		TickInterval: *tick, ElectionTicks: *electionTicks, HeartbeatTicks: *heartbeat,
+		PreVote: *preVote, CheckQuorum: *checkQuorum,
 		Logger: log,
 	})
 }

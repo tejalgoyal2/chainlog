@@ -10,17 +10,21 @@ import (
 )
 
 var msgTypeToPB = map[raft.MsgType]pb.MsgType{
-	raft.MsgVote:     pb.MsgType_MSG_VOTE,
-	raft.MsgVoteResp: pb.MsgType_MSG_VOTE_RESP,
-	raft.MsgApp:      pb.MsgType_MSG_APP,
-	raft.MsgAppResp:  pb.MsgType_MSG_APP_RESP,
+	raft.MsgVote:        pb.MsgType_MSG_VOTE,
+	raft.MsgVoteResp:    pb.MsgType_MSG_VOTE_RESP,
+	raft.MsgApp:         pb.MsgType_MSG_APP,
+	raft.MsgAppResp:     pb.MsgType_MSG_APP_RESP,
+	raft.MsgPreVote:     pb.MsgType_MSG_PRE_VOTE,
+	raft.MsgPreVoteResp: pb.MsgType_MSG_PRE_VOTE_RESP,
 }
 
 var msgTypeFromPB = map[pb.MsgType]raft.MsgType{
-	pb.MsgType_MSG_VOTE:      raft.MsgVote,
-	pb.MsgType_MSG_VOTE_RESP: raft.MsgVoteResp,
-	pb.MsgType_MSG_APP:       raft.MsgApp,
-	pb.MsgType_MSG_APP_RESP:  raft.MsgAppResp,
+	pb.MsgType_MSG_VOTE:          raft.MsgVote,
+	pb.MsgType_MSG_VOTE_RESP:     raft.MsgVoteResp,
+	pb.MsgType_MSG_APP:           raft.MsgApp,
+	pb.MsgType_MSG_APP_RESP:      raft.MsgAppResp,
+	pb.MsgType_MSG_PRE_VOTE:      raft.MsgPreVote,
+	pb.MsgType_MSG_PRE_VOTE_RESP: raft.MsgPreVoteResp,
 }
 
 // toPB converts a raft message to its wire form. Entry data is not copied: the

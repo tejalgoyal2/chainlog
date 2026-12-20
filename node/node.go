@@ -40,6 +40,9 @@ type Config struct {
 	TickInterval   time.Duration
 	ElectionTicks  int
 	HeartbeatTicks int
+	// PreVote and CheckQuorum are the raft.Config options of the same names.
+	PreVote     bool
+	CheckQuorum bool
 
 	Storage   Storage
 	Restored  raft.Restored // state loaded from Storage at startup
@@ -126,6 +129,8 @@ func New(cfg Config) (*Node, error) {
 		ElectionTick:     cfg.ElectionTicks,
 		HeartbeatTick:    cfg.HeartbeatTicks,
 		MaxEntriesPerMsg: maxProposals,
+		PreVote:          cfg.PreVote,
+		CheckQuorum:      cfg.CheckQuorum,
 		// Election timeouts only need to differ between nodes. The loop
 		// goroutine is the sole user of this source, so it needs no lock.
 		Rand: rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)<<32)),

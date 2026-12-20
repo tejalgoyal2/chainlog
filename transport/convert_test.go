@@ -30,3 +30,19 @@ func TestMessageRoundTrip(t *testing.T) {
 		t.Fatalf("round trip changed the message:\n in  %+v\n out %+v", in, out)
 	}
 }
+
+// Every message type must have a wire form, the pre-vote pair included: a type
+// missing from the maps would be sent as "unspecified" and refused on arrival,
+// so a cluster with pre-vote on could never elect anyone.
+func TestEveryMessageTypeRoundTrips(t *testing.T) {
+	for _, typ := range []raft.MsgType{raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgPreVote, raft.MsgPreVoteResp} {
+		in := raft.Message{Type: typ, From: 1, To: 2, Term: 9, LastLogIndex: 4, LastLogTerm: 3, Granted: true}
+		out, err := fromPB(toPB(in))
+		if err != nil {
+			t.Fatalf("%v: %v", typ, err)
+		}
+		if !reflect.DeepEqual(in, out) {
+			t.Fatalf("%v: round trip changed the message:\n in  %+v\n out %+v", typ, in, out)
+		}
+	}
+}
