@@ -15,11 +15,14 @@ var (
 // State is a node's role.
 type State uint8
 
-// Roles from Figure 2.
+// Roles from Figure 2, plus the pre-candidate a node is while it asks whether an
+// election could succeed (see Config.PreVote). A pre-candidate has not changed
+// its term or its vote.
 const (
 	Follower State = iota
 	Candidate
 	Leader
+	PreCandidate
 )
 
 func (s State) String() string {
@@ -30,6 +33,8 @@ func (s State) String() string {
 		return "candidate"
 	case Leader:
 		return "leader"
+	case PreCandidate:
+		return "pre-candidate"
 	}
 	return "?"
 }
@@ -55,6 +60,20 @@ type Config struct {
 	MaxEntriesPerMsg int
 	// Rand randomizes election timeouts.
 	Rand Rand
+
+	// PreVote makes a node whose election timer fires ask the others, at
+	// term+1, whether they would vote for it, and campaign only if a majority
+	// say yes. It changes neither its term nor its vote until they do, and the
+	// asked nodes change nothing either. A node that was cut off from the
+	// cluster therefore comes back with the term it left with. A node says yes
+	// only if the asker's log is at least as up to date as its own and it has
+	// not heard from a leader for ElectionTick ticks.
+	PreVote bool
+	// CheckQuorum makes a leader step down when fewer than a majority of the
+	// cluster (itself included) have answered it within ElectionTick ticks, and
+	// makes a node that heard from a leader within ElectionTick ticks ignore
+	// vote requests for a higher term instead of adopting that term.
+	CheckQuorum bool
 }
 
 // Restored is the persisted state a node boots from. The zero value is a fresh
@@ -98,7 +117,10 @@ type Node struct {
 	heartbeatElapsed int
 	electionTimeout  int
 
-	votes []bool   // candidate: votes[i] is peers[i]'s grant
+	now       uint64   // ticks since the node was created
+	lastHeard []uint64 // leader: the value of now when peers[i] last answered
+
+	votes []bool   // candidate or pre-candidate: votes[i] is peers[i]'s grant
 	next  []uint64 // leader: next index to send to peers[i]
 	match []uint64 // leader: highest index known replicated on peers[i]
 
@@ -182,7 +204,12 @@ func (n *Node) peerIndex(id ID) int {
 
 // Tick advances the node's logical clock by one tick.
 func (n *Node) Tick() {
+	n.now++
 	if n.state == Leader {
+		if n.cfg.CheckQuorum && !n.heardFromQuorum() {
+			n.becomeFollower(n.term, 0)
+			return
+		}
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.cfg.HeartbeatTick {
 			n.heartbeatElapsed = 0
@@ -353,8 +380,24 @@ func (n *Node) Step(m Message) {
 	if m.To != n.id || m.From == n.id || n.peerIndex(m.From) < 0 {
 		return
 	}
+	// Pre-votes are about a term the sender has not entered, so they are
+	// handled before the term comparison below and never move this node's term.
+	switch m.Type {
+	case MsgPreVote:
+		n.handlePreVote(m)
+		return
+	case MsgPreVoteResp:
+		n.handlePreVoteResp(m)
+		return
+	}
 	switch {
 	case m.Term > n.term:
+		if m.Type == MsgVote && n.cfg.CheckQuorum && n.heardFromLeader() {
+			// A leader is alive as far as this node can tell, so a candidate
+			// for a higher term is a node that missed it. Adopting its term
+			// would end the leader's term.
+			return
+		}
 		// A newer term always wins: adopt it and fall back to follower.
 		lead := ID(0)
 		if m.Type == MsgApp {
@@ -429,7 +472,7 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	}
 	n.state = Follower
 	n.leader = lead
-	n.votes, n.next, n.match = nil, nil, nil
+	n.votes, n.next, n.match, n.lastHeard = nil, nil, nil, nil
 	// Reads that were waiting on this leader are abandoned: it no longer knows
 	// it can answer them. The host fails them.
 	n.readQueue, n.round = nil, nil
@@ -437,8 +480,37 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	n.resetElectionTimer()
 }
 
-// campaign starts an election: bump the term, vote for self, ask everyone else.
+// campaign is what an expired election timer does: ask for pre-votes if they
+// are on and there is anyone to ask, otherwise start the election itself.
 func (n *Node) campaign() {
+	if n.cfg.PreVote && n.quorum() > 1 {
+		n.preCampaign()
+		return
+	}
+	n.startElection()
+}
+
+// preCampaign asks every peer whether it would vote for this node at term+1.
+// It changes neither the term nor the vote.
+func (n *Node) preCampaign() {
+	n.state = PreCandidate
+	n.leader = 0
+	n.votes = make([]bool, len(n.peers))
+	n.votes[n.self] = true
+	n.resetElectionTimer()
+	for _, p := range n.peers {
+		if p == n.id {
+			continue
+		}
+		n.send(Message{
+			Type: MsgPreVote, To: p, Term: n.term + 1,
+			LastLogIndex: n.log.lastIndex(), LastLogTerm: n.log.lastTerm(),
+		})
+	}
+}
+
+// startElection bumps the term, votes for self and asks everyone else.
+func (n *Node) startElection() {
 	n.term++
 	n.votedFor = n.id
 	n.state = Candidate
@@ -467,6 +539,10 @@ func (n *Node) becomeLeader() {
 	n.heartbeatElapsed = 0
 	n.votes = nil
 	n.readSeq = 0
+	n.lastHeard = make([]uint64, len(n.peers))
+	for i := range n.lastHeard {
+		n.lastHeard[i] = n.now // winning counts as hearing from the voters
+	}
 	n.next = make([]uint64, len(n.peers))
 	n.match = make([]uint64, len(n.peers))
 	for i := range n.peers {
@@ -484,16 +560,81 @@ func (n *Node) becomeLeader() {
 // handleVote implements RequestVote's receiver rules (Figure 2).
 func (n *Node) handleVote(m Message) {
 	canVote := n.votedFor == 0 || n.votedFor == m.From
-	// The candidate's log must be at least as up to date as ours: higher last
-	// term wins, and on equal terms the longer log wins (section 5.4.1).
-	upToDate := m.LastLogTerm > n.log.lastTerm() ||
-		(m.LastLogTerm == n.log.lastTerm() && m.LastLogIndex >= n.log.lastIndex())
-	grant := canVote && upToDate
+	grant := canVote && n.logUpToDate(m)
 	if grant {
 		n.votedFor = m.From
 		n.electionElapsed = 0
 	}
 	n.send(Message{Type: MsgVoteResp, To: m.From, Term: n.term, Granted: grant})
+}
+
+// logUpToDate reports whether the log described by a vote or pre-vote request is
+// at least as up to date as ours: higher last term wins, and on equal terms the
+// longer log wins (section 5.4.1).
+func (n *Node) logUpToDate(m Message) bool {
+	return m.LastLogTerm > n.log.lastTerm() ||
+		(m.LastLogTerm == n.log.lastTerm() && m.LastLogIndex >= n.log.lastIndex())
+}
+
+// heardFromLeader reports whether this node has a leader it has heard from
+// within the minimum election timeout. A leader counts as having heard from
+// itself.
+func (n *Node) heardFromLeader() bool {
+	if n.state == Leader {
+		return true
+	}
+	return n.leader != 0 && n.electionElapsed < n.cfg.ElectionTick
+}
+
+// heardFromQuorum reports whether, counting itself, a majority of the cluster
+// has answered this leader within the last ElectionTick ticks.
+func (n *Node) heardFromQuorum() bool {
+	heard := 1
+	for i, at := range n.lastHeard {
+		if i != n.self && n.now-at < uint64(n.cfg.ElectionTick) {
+			heard++
+		}
+	}
+	return heard >= n.quorum()
+}
+
+// handlePreVote answers a request to vote at term m.Term, which is the sender's
+// term plus one. It grants only if that term is newer than ours, the sender's
+// log is up to date and no leader has been heard from lately. Nothing about
+// this node changes: not its term, not its vote, not its election timer. A
+// refusal carries our own term, so a sender that is behind learns of it.
+func (n *Node) handlePreVote(m Message) {
+	resp := Message{Type: MsgPreVoteResp, To: m.From, Term: n.term}
+	if m.Term > n.term && n.logUpToDate(m) && !n.heardFromLeader() {
+		resp.Term, resp.Granted = m.Term, true
+	}
+	n.send(resp)
+}
+
+// handlePreVoteResp counts a pre-vote for this pre-candidate and starts the
+// election once a majority have granted. A grant carries the term asked about,
+// which is not a term anyone has entered, so it is never adopted. A refusal
+// carries the refuser's own term, which is adopted if it is newer.
+func (n *Node) handlePreVoteResp(m Message) {
+	if !m.Granted {
+		if m.Term > n.term {
+			n.becomeFollower(m.Term, 0)
+		}
+		return
+	}
+	if n.state != PreCandidate || m.Term != n.term+1 {
+		return // an answer to an older round
+	}
+	n.votes[n.peerIndex(m.From)] = true
+	granted := 0
+	for _, v := range n.votes {
+		if v {
+			granted++
+		}
+	}
+	if granted >= n.quorum() {
+		n.startElection()
+	}
 }
 
 func (n *Node) handleVoteResp(m Message) {
@@ -517,7 +658,7 @@ func (n *Node) handleVoteResp(m Message) {
 // batch leaves no trace.
 func (n *Node) handleApp(m Message) {
 	switch n.state {
-	case Candidate:
+	case Candidate, PreCandidate:
 		n.becomeFollower(m.Term, m.From) // a leader exists for our term
 	case Leader:
 		return // two leaders in one term cannot happen
@@ -577,6 +718,7 @@ func (n *Node) handleAppResp(m Message) {
 		return
 	}
 	p := n.peerIndex(m.From)
+	n.lastHeard[p] = n.now
 	if m.ReadRound != 0 {
 		n.ackRound(p, m.ReadRound) // any reply in our term shows the sender accepts us as leader
 	}

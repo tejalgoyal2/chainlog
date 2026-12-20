@@ -19,12 +19,12 @@ func (m Message) String() string {
 	b = append(b, " t="...)
 	b = strconv.AppendUint(b, m.Term, 10)
 	switch m.Type {
-	case MsgVote:
+	case MsgVote, MsgPreVote:
 		b = append(b, " last="...)
 		b = strconv.AppendUint(b, m.LastLogIndex, 10)
 		b = append(b, '/')
 		b = strconv.AppendUint(b, m.LastLogTerm, 10)
-	case MsgVoteResp:
+	case MsgVoteResp, MsgPreVoteResp:
 		b = append(b, " granted="...)
 		b = strconv.AppendBool(b, m.Granted)
 	case MsgApp:

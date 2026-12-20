@@ -40,12 +40,15 @@ type HardState struct {
 // MsgType is the kind of an RPC message.
 type MsgType uint8
 
-// Message types: the two RPCs of the paper, each with its response.
+// Message types: the two RPCs of the paper, each with its response, and the
+// pre-vote request and response (dissertation section 9.6).
 const (
 	MsgVote MsgType = iota + 1
 	MsgVoteResp
 	MsgApp
 	MsgAppResp
+	MsgPreVote
+	MsgPreVoteResp
 )
 
 func (t MsgType) String() string {
@@ -58,11 +61,15 @@ func (t MsgType) String() string {
 		return "App"
 	case MsgAppResp:
 		return "AppResp"
+	case MsgPreVote:
+		return "PreVote"
+	case MsgPreVoteResp:
+		return "PreVoteResp"
 	}
 	return "?"
 }
 
-// Message is the single wire type for all four RPC messages. Fields are
+// Message is the single wire type for every message. Fields are
 // grouped by the message that uses them.
 type Message struct {
 	Type MsgType
@@ -70,7 +77,8 @@ type Message struct {
 	To   ID
 	Term uint64
 
-	// MsgVote (RequestVote).
+	// MsgVote (RequestVote) and MsgPreVote. A pre-vote carries the term the
+	// sender would campaign in, which is one more than its own.
 	LastLogIndex uint64
 	LastLogTerm  uint64
 
@@ -81,7 +89,8 @@ type Message struct {
 	Entries      []Entry
 	LeaderCommit uint64
 
-	// MsgVoteResp.
+	// MsgVoteResp and MsgPreVoteResp. A granted pre-vote carries the term it
+	// was asked about; a refused one carries the refuser's own term.
 	Granted bool
 
 	// MsgAppResp.
