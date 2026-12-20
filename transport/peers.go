@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,9 @@ type Peers struct {
 	log   *slog.Logger
 	peers map[raft.ID]*peer
 	wg    sync.WaitGroup
+	// dial opens one TCP connection to a peer. It resolves the peer's name
+	// every time it runs: see run.
+	dial func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 type peer struct {
@@ -54,7 +58,9 @@ func NewPeers(addrs map[raft.ID]string, log *slog.Logger) *Peers {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	p := &Peers{log: log, peers: make(map[raft.ID]*peer, len(addrs))}
+	p := &Peers{log: log, peers: make(map[raft.ID]*peer, len(addrs)), dial: func(ctx context.Context, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}}
 	for id, addr := range addrs {
 		p.peers[id] = &peer{id: id, addr: addr, queue: make(chan *pb.Message, queueSize)}
 	}
@@ -68,7 +74,7 @@ func (p *Peers) Start(ctx context.Context) {
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
-			pr.run(ctx, p.log.With("peer", uint64(pr.id), "addr", pr.addr))
+			pr.run(ctx, p.dial, p.log.With("peer", uint64(pr.id), "addr", pr.addr))
 		}()
 	}
 }
@@ -102,8 +108,16 @@ func (p *Peers) Dropped(id raft.ID) uint64 {
 
 // run keeps a stream to the peer open, reconnecting with jittered exponential
 // backoff, and pushes queued messages down it.
-func (pr *peer) run(ctx context.Context, log *slog.Logger) {
-	conn, err := grpc.NewClient(pr.addr,
+//
+// The target uses the passthrough resolver and a dialer of our own, so the
+// peer's name is looked up on every connection attempt. gRPC's default DNS
+// resolver looks it up once and then at most every 30 seconds, and a peer whose
+// address changed (a container reattached to its network, a rescheduled pod)
+// stayed unreachable for that long, or was reached at the address of whoever
+// had taken its old one.
+func (pr *peer) run(ctx context.Context, dial func(context.Context, string) (net.Conn, error), log *slog.Logger) {
+	conn, err := grpc.NewClient("passthrough:///"+pr.addr,
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, addr) }),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff:           backoff.Config{BaseDelay: reconnectBase, Multiplier: 1.6, Jitter: 0.2, MaxDelay: reconnectMax},
