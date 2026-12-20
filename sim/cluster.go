@@ -13,6 +13,10 @@ type Config struct {
 	Seed  uint64
 	Nodes int // cluster size, typically 3 or 5
 
+	// PreVote and CheckQuorum are passed to every node's raft.Config.
+	PreVote     bool
+	CheckQuorum bool
+
 	// ChaosFor is how long faults are injected (virtual ms). SettleFor is the
 	// longest the cluster may take to converge after the faults stop.
 	// Zero values pick defaults.
@@ -256,6 +260,7 @@ func (c *cluster) startNode(i int) {
 	}
 	rn, err := raft.New(raft.Config{
 		ID: n.id, Peers: ids, ElectionTick: electionTicks, HeartbeatTick: heartbeatTick, Rand: n.rng,
+		PreVote: c.cfg.PreVote, CheckQuorum: c.cfg.CheckQuorum,
 	}, raft.Restored{HardState: n.hs, Entries: append([]raft.Entry(nil), n.log...)})
 	if err != nil {
 		c.fail(InvHashChain, "node %d refused to restart on its persisted log: %v", n.id, err)

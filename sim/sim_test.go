@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ var (
 	seedsFlag     = flag.Int("seeds", 100, "how many seeds TestSeeds sweeps, per cluster size")
 	seedStartFlag = flag.Uint64("seed-start", 1, "first seed of the sweep")
 	nodesFlag     = flag.String("nodes", "3,5", "comma-separated cluster sizes to sweep")
+	modesFlag     = flag.String("modes", "off,on", "comma-separated raft settings to sweep: off, prevote, checkquorum, on (both)")
+	compareFlag   = flag.Bool("compare", false, "TestCompareModes: print the term, election and deposal distributions per setting")
 	seedFlag      = flag.Uint64("seed", 0, "TestReplay: the seed to replay")
 	traceFlag     = flag.String("trace-out", "", "TestReplay: write the full event trace to this file ('-' for stdout)")
 	linEveryFlag  = flag.Int("lin-every", 1, "TestSeeds: check client-history linearizability on every Nth seed (0 = never)")
@@ -52,8 +55,42 @@ func nodeSizes(t testing.TB) []int {
 	return out
 }
 
-func replayCmd(seed uint64, nodes int) string {
-	return fmt.Sprintf("go test ./sim -run TestReplay -seed=%d -nodes=%d -v", seed, nodes)
+// mode is one setting of the raft options under test.
+type mode struct {
+	name                 string
+	preVote, checkQuorum bool
+}
+
+var allModes = []mode{
+	{"off", false, false},
+	{"prevote", true, false},
+	{"checkquorum", false, true},
+	{"on", true, true},
+}
+
+func modeList(t testing.TB) []mode {
+	var out []mode
+	for _, s := range strings.Split(*modesFlag, ",") {
+		s = strings.TrimSpace(s)
+		found := false
+		for _, m := range allModes {
+			if m.name == s {
+				out, found = append(out, m), true
+			}
+		}
+		if !found {
+			t.Fatalf("bad -modes value %q", s)
+		}
+	}
+	return out
+}
+
+func (m mode) config(seed uint64, nodes int) Config {
+	return Config{Seed: seed, Nodes: nodes, PreVote: m.preVote, CheckQuorum: m.checkQuorum}
+}
+
+func replayCmd(seed uint64, nodes int, m mode) string {
+	return fmt.Sprintf("go test ./sim -run TestReplay -seed=%d -nodes=%d -modes=%s -v", seed, nodes, m.name)
 }
 
 // TestSeeds runs many seeds, each a fresh cluster under a different fault
@@ -62,12 +99,14 @@ func replayCmd(seed uint64, nodes int) string {
 //
 //	go test ./sim -run TestSeeds -seeds=2000
 func TestSeeds(t *testing.T) {
-	for _, n := range nodeSizes(t) {
-		sweep(t, n)
+	for _, m := range modeList(t) {
+		for _, n := range nodeSizes(t) {
+			t.Run(fmt.Sprintf("%s/%d", m.name, n), func(t *testing.T) { sweep(t, n, m) })
+		}
 	}
 }
 
-func sweep(t *testing.T, nodes int) {
+func sweep(t *testing.T, nodes int, m mode) {
 	start := time.Now()
 	seeds := *seedsFlag
 	results := make([]Result, seeds)
@@ -79,7 +118,7 @@ func sweep(t *testing.T, nodes int) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				r := Run(Config{Seed: *seedStartFlag + uint64(i), Nodes: nodes})
+				r := Run(m.config(*seedStartFlag+uint64(i), nodes))
 				if r.Violation == nil && *linEveryFlag > 0 && i%*linEveryFlag == 0 {
 					began := time.Now()
 					lin[i].checked = true
@@ -105,13 +144,13 @@ func sweep(t *testing.T, nodes int) {
 			failed++
 			if failed <= 5 {
 				t.Errorf("seed %d (%d nodes): history of %d ops is not linearizable\n  replay: %s\n  visualization: %s",
-					r.Seed, nodes, len(r.History), replayCmd(r.Seed, nodes), writeViz(r))
+					r.Seed, nodes, len(r.History), replayCmd(r.Seed, nodes, m), writeViz(r))
 			}
 			continue
 		}
 		if lin[i].res == porcupine.Unknown {
 			t.Logf("seed %d (%d nodes): linearizability check inconclusive after %v (%d ops, %d pending appends); replay: %s",
-				r.Seed, nodes, *linLimitFlag, len(r.History), r.Stats.PendingOps, replayCmd(r.Seed, nodes))
+				r.Seed, nodes, *linLimitFlag, len(r.History), r.Stats.PendingOps, replayCmd(r.Seed, nodes, m))
 		}
 		tot.Events += r.Stats.Events
 		tot.MessagesSent += r.Stats.MessagesSent
@@ -130,12 +169,12 @@ func sweep(t *testing.T, nodes int) {
 			failed++
 			if failed <= 5 {
 				t.Errorf("seed %d (%d nodes): %v\n  replay: %s\n  last events:\n    %s",
-					r.Seed, nodes, r.Violation, replayCmd(r.Seed, nodes), strings.Join(r.Tail[max(0, len(r.Tail)-12):], "    "))
+					r.Seed, nodes, r.Violation, replayCmd(r.Seed, nodes, m), strings.Join(r.Tail[max(0, len(r.Tail)-12):], "    "))
 			}
 		}
 	}
-	t.Logf("%d nodes: %d seeds, %d failed, %v | %d events, %d msgs (%d dropped, %d partitioned, %d to crashed nodes, %d duplicated), %d partitions, %d crashes, %d elections, %d/%d commands acked, %d log entries committed, %d leader saves of 2+ entries",
-		nodes, seeds, failed, time.Since(start).Round(time.Millisecond), tot.Events, tot.MessagesSent,
+	t.Logf("%d nodes, pre-vote and CheckQuorum %s: %d seeds, %d failed, %v | %d events, %d msgs (%d dropped, %d partitioned, %d to crashed nodes, %d duplicated), %d partitions, %d crashes, %d elections, %d/%d commands acked, %d log entries committed, %d leader saves of 2+ entries",
+		nodes, m.name, seeds, failed, time.Since(start).Round(time.Millisecond), tot.Events, tot.MessagesSent,
 		tot.DroppedRandom, tot.DroppedPartiton, tot.DroppedNodeDown, tot.Duplicated,
 		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength, tot.BatchedReadies)
 	t.Log(ls.String(nodes))
@@ -198,7 +237,7 @@ func TestReplay(t *testing.T) {
 		t.Skip("pass -seed=N to replay a seed")
 	}
 	nodes := nodeSizes(t)[0]
-	cfg := Config{Seed: *seedFlag, Nodes: nodes}
+	cfg := modeList(t)[0].config(*seedFlag, nodes)
 	if *traceFlag == "-" {
 		cfg.Trace = os.Stdout
 	} else if *traceFlag != "" {
@@ -226,16 +265,19 @@ func TestReplay(t *testing.T) {
 // TestDeterministicTrace is the property everything else rests on: one seed,
 // one history. The full trace bytes (not only a hash) must match across runs.
 func TestDeterministicTrace(t *testing.T) {
-	for _, nodes := range []int{3, 5} {
-		for _, seed := range []uint64{1, 2, 42, 20260101} {
-			var a, b bytes.Buffer
-			ra := Run(Config{Seed: seed, Nodes: nodes, Trace: &a})
-			rb := Run(Config{Seed: seed, Nodes: nodes, Trace: &b})
-			if ra.TraceHash != rb.TraceHash || !bytes.Equal(a.Bytes(), b.Bytes()) {
-				t.Fatalf("seed %d, %d nodes: two runs produced different traces", seed, nodes)
-			}
-			if a.Len() == 0 || ra.Stats.Events < 1000 {
-				t.Fatalf("seed %d: trace suspiciously small (%d bytes, %d events)", seed, a.Len(), ra.Stats.Events)
+	for _, m := range []mode{allModes[0], allModes[3]} {
+		for _, nodes := range []int{3, 5} {
+			for _, seed := range []uint64{1, 2, 42, 20260101} {
+				var a, b bytes.Buffer
+				ca, cb := m.config(seed, nodes), m.config(seed, nodes)
+				ca.Trace, cb.Trace = &a, &b
+				ra, rb := Run(ca), Run(cb)
+				if ra.TraceHash != rb.TraceHash || !bytes.Equal(a.Bytes(), b.Bytes()) {
+					t.Fatalf("seed %d, %d nodes, %s: two runs produced different traces", seed, nodes, m.name)
+				}
+				if a.Len() == 0 || ra.Stats.Events < 1000 {
+					t.Fatalf("seed %d: trace suspiciously small (%d bytes, %d events)", seed, a.Len(), ra.Stats.Events)
+				}
 			}
 		}
 	}
@@ -252,7 +294,8 @@ func TestDifferentSeedsDiffer(t *testing.T) {
 	}
 }
 
-// TestGoldenTraces pins the trace hash of two seeds. The PRNG, the event order
+// TestGoldenTraces pins the trace hash of two seeds, with pre-vote and
+// CheckQuorum off and on. The PRNG, the event order
 // and the trace format are all defined in this repo, so these hashes must come
 // out the same on every OS and architecture; a mismatch in CI means platform
 // behaviour (map order, scheduling, formatting) leaked into a run. When the
@@ -262,18 +305,21 @@ func TestGoldenTraces(t *testing.T) {
 	golden := []struct {
 		seed  uint64
 		nodes int
+		mode  mode
 		hash  string
 	}{
-		{1, 3, "e4a36b402a0afcbad33638757a005e9a840934ff8b0e1f850bf5ccb0c4de900b"},
-		{1, 5, "8dfb9385de370fada97ffa44fb0d1e4ac922305b8178f905087e402cc5713675"},
+		{1, 3, allModes[0], "e4a36b402a0afcbad33638757a005e9a840934ff8b0e1f850bf5ccb0c4de900b"},
+		{1, 5, allModes[0], "8dfb9385de370fada97ffa44fb0d1e4ac922305b8178f905087e402cc5713675"},
+		{1, 3, allModes[3], "a3f8f20c34d78710328e70b12d1530323d9cc72710c9945226ed5bfc24f4f7da"},
+		{1, 5, allModes[3], "92003ea8bb8955321303bb5e394b53d024dc2f85edd6d06e8d59e9c08071f1d5"},
 	}
 	for _, g := range golden {
-		r := Run(Config{Seed: g.seed, Nodes: g.nodes})
+		r := Run(g.mode.config(g.seed, g.nodes))
 		if r.Violation != nil {
 			t.Fatalf("seed %d: %v", g.seed, r.Violation)
 		}
 		if r.TraceHash != g.hash {
-			t.Errorf("seed %d, %d nodes: trace hash %s, golden %s", g.seed, g.nodes, r.TraceHash, g.hash)
+			t.Errorf("seed %d, %d nodes, %s: trace hash %s, golden %s", g.seed, g.nodes, g.mode.name, r.TraceHash, g.hash)
 		}
 	}
 }
@@ -301,5 +347,73 @@ func TestTamperedDiskIsRefusedOnRestart(t *testing.T) {
 	}
 	if refused == 0 {
 		t.Fatal("no run reached the restart refusal")
+	}
+}
+
+// dist summarizes one number per run.
+type dist struct{ v []int }
+
+func (d *dist) add(x int) { d.v = append(d.v, x) }
+
+func (d dist) String() string {
+	s := append([]int(nil), d.v...)
+	sort.Ints(s)
+	at := func(p int) int { return s[max((p*len(s)+99)/100, 1)-1] }
+	sum := 0
+	for _, x := range s {
+		sum += x
+	}
+	return fmt.Sprintf("median %d, p90 %d, p99 %d, max %d, mean %.2f, total %d", at(50), at(90), at(99), s[len(s)-1], float64(sum)/float64(len(s)), sum)
+}
+
+// TestCompareModes runs the same seeds under each setting and prints how the
+// terms, the elections and the needless step-downs are distributed per run. It
+// asserts only that no run breaks an invariant.
+//
+//	go test ./sim -run TestCompareModes -compare -seeds=2000 -modes=off,on -v
+func TestCompareModes(t *testing.T) {
+	if !*compareFlag {
+		t.Skip("pass -compare to run")
+	}
+	for _, nodes := range nodeSizes(t) {
+		for _, m := range modeList(t) {
+			results := make([]Result, *seedsFlag)
+			var wg sync.WaitGroup
+			jobs := make(chan int)
+			for w := 0; w < runtime.GOMAXPROCS(0); w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range jobs {
+						results[i] = Run(m.config(*seedStartFlag+uint64(i), nodes))
+					}
+				}()
+			}
+			for i := range results {
+				jobs <- i
+			}
+			close(jobs)
+			wg.Wait()
+			var maxTerm, campaigns, elected, needless dist
+			withNeedless, failed := 0, 0
+			for _, r := range results {
+				if r.Violation != nil {
+					failed++
+					continue
+				}
+				maxTerm.add(int(r.Stats.MaxTerm))
+				campaigns.add(r.Stats.Campaigns)
+				elected.add(r.Stats.LeaderElections)
+				needless.add(r.Stats.NeedlessDeposed)
+				if r.Stats.NeedlessDeposed > 0 {
+					withNeedless++
+				}
+			}
+			t.Logf("%d nodes, %s, seeds %d-%d (%d failed)\n  highest term:          %v\n  campaigns (term raises): %v\n  leaders elected:       %v\n  needless step-downs:   %v; %d runs had one or more",
+				nodes, m.name, *seedStartFlag, *seedStartFlag+uint64(*seedsFlag)-1, failed, maxTerm, campaigns, elected, needless, withNeedless)
+			if failed > 0 {
+				t.Errorf("%d runs failed", failed)
+			}
+		}
 	}
 }
