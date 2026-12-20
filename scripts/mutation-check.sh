@@ -80,4 +80,21 @@ mutant "CheckQuorum never steps the leader down" raft/node.go \
 mutant "CheckQuorum followers still adopt a higher term from a vote request" raft/node.go \
   's/if m\.Type == MsgVote && n\.cfg\.CheckQuorum && n\.heardFromLeader\(\) \{/if false {/'
 
+mutant "compaction drops one entry too many" raft/log.go \
+  's/rest := l\.ents\[i-l\.offset\+1:\]/rest := l.ents[i-l.offset+2:]/'
+mutant "compaction may pass the applied index" raft/node.go \
+  's/if index > n\.applied \{/if false {/'
+mutant "leader sends entries, not a snapshot, below its first index" raft/node.go \
+  's/if prev < n\.log\.offset \{\n\t\t\/\/ The entry before/if false {\n\t\t\/\/ The entry before/'
+mutant "follower installs a snapshot that is not ahead of its commit index" raft/node.go \
+  's/if s\.Index <= n\.commit \{/if false {/'
+mutant "follower accepts a snapshot whose last entry has another hash" raft/node.go \
+  's/if n\.log\.hash\(s\.Index\) != s\.Hash \{/if false {/'
+mutant "follower keeps its old log after installing a snapshot" raft/node.go \
+  's/\tn\.log\.reset\(s\)\n//'
+mutant "follower treats a message that starts below its snapshot as a mismatch" raft/node.go \
+  's/if m\.PrevLogIndex < n\.log\.offset \{/if false {/'
+mutant "term hint ignores the first index held" raft/log.go \
+  's/for i > l\.firstIndex\(\) &&/for i > 1 \&\&/'
+
 exit $survived
