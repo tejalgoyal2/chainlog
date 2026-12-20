@@ -4,7 +4,11 @@
 //	          --client-addr 127.0.0.1:8001 --data-dir /var/lib/chainlog/1
 //
 // --peers lists every member, this node included, with the address peers use
-// to reach it. This node listens on its own entry.
+// to reach it. This node listens on its own entry unless --peer-listen says
+// otherwise: when the entry is a hostname, it is resolved once, at bind time,
+// and the node is deaf to peers if its address later changes (a container that
+// is reattached to its network gets a new one). --peer-listen 0.0.0.0:7000 binds
+// every address and keeps the hostname only as what peers dial.
 package main
 
 import (
@@ -38,6 +42,7 @@ func run() error {
 		id            = flag.Uint64("id", 0, "this node's id (nonzero)")
 		peersFlag     = flag.String("peers", "", "all members as id=host:port,... including this node")
 		clientAddr    = flag.String("client-addr", "", "address to serve the client API on")
+		peerListen    = flag.String("peer-listen", "", "address to bind for peer traffic (default: this node's own --peers entry)")
 		dataDir       = flag.String("data-dir", "", "directory for the write-ahead log (empty: memory only, nothing survives a restart)")
 		tick          = flag.Duration("tick", 10*time.Millisecond, "length of one raft tick")
 		electionTicks = flag.Int("election-ticks", 30, "ticks without a leader before a follower campaigns (timeout is randomised up to twice this)")
@@ -68,7 +73,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	peerLis, err := net.Listen("tcp", self)
+	peerLis, err := net.Listen("tcp", peerBindAddr(self, *peerListen))
 	if err != nil {
 		return err
 	}
@@ -88,6 +93,15 @@ func run() error {
 		TickInterval: *tick, ElectionTicks: *electionTicks, HeartbeatTicks: *heartbeat,
 		Logger: log,
 	})
+}
+
+// peerBindAddr is the address the peer listener binds: the --peer-listen flag
+// if set, else the node's own entry in --peers.
+func peerBindAddr(self, flag string) string {
+	if flag != "" {
+		return flag
+	}
+	return self
 }
 
 // openStorage picks the storage backend. With a data directory it opens the
