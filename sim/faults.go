@@ -80,6 +80,9 @@ func (c *cluster) onChaos() {
 		points := [...]int{0, 0, 100, 400}
 		c.crashOnVotePM = points[r.Intn(len(points))]
 		c.crashOnProposePM = points[r.Intn(len(points))]
+		if c.cfg.SnapshotEvery > 0 {
+			c.crashOnChunkPM = points[r.Intn(len(points))]
+		}
 		c.tr.printf(c.now, "chaos noise drop=%d dup=%d spike=%d crash-on-vote=%d crash-on-propose=%d",
 			c.net.dropPM, c.net.dupPM, c.net.spikePM, c.crashOnVotePM, c.crashOnProposePM)
 	}
@@ -128,6 +131,9 @@ func (c *cluster) crash(i, downFor int) {
 	n := c.nodes[i]
 	if !n.up {
 		return
+	}
+	if n.installing {
+		c.stats.InstallCrashes++
 	}
 	n.up, n.node, n.props, n.reads = false, nil, nil, nil
 	n.epoch++ // invalidate its pending tick

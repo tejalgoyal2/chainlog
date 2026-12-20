@@ -25,6 +25,7 @@ var (
 	compareFlag   = flag.Bool("compare", false, "TestCompareModes: print the term, election and deposal distributions per setting")
 	seedFlag      = flag.Uint64("seed", 0, "TestReplay: the seed to replay")
 	traceFlag     = flag.String("trace-out", "", "TestReplay: write the full event trace to this file ('-' for stdout)")
+	snapEveryFlag = flag.Int("snap-every", 8, "TestSeeds: compact each node's log every this many applied entries (0 = never)")
 	linEveryFlag  = flag.Int("lin-every", 1, "TestSeeds: check client-history linearizability on every Nth seed (0 = never)")
 	linLimitFlag  = flag.Duration("lin-timeout", 10*time.Second, "linearizability check time limit per history; a timeout is inconclusive, not a pass")
 )
@@ -86,7 +87,7 @@ func modeList(t testing.TB) []mode {
 }
 
 func (m mode) config(seed uint64, nodes int) Config {
-	return Config{Seed: seed, Nodes: nodes, PreVote: m.preVote, CheckQuorum: m.checkQuorum}
+	return Config{Seed: seed, Nodes: nodes, PreVote: m.preVote, CheckQuorum: m.checkQuorum, SnapshotEvery: *snapEveryFlag}
 }
 
 func replayCmd(seed uint64, nodes int, m mode) string {
@@ -137,7 +138,7 @@ func sweep(t *testing.T, nodes int, m mode) {
 
 	var tot Stats
 	var ls linStats
-	failed := 0
+	failed, withInstall := 0, 0
 	for i, r := range results {
 		ls.add(lin[i], r)
 		if lin[i].res == porcupine.Illegal {
@@ -165,6 +166,13 @@ func sweep(t *testing.T, nodes int, m mode) {
 		tot.CommandsSent += r.Stats.CommandsSent
 		tot.CommandsAcked += r.Stats.CommandsAcked
 		tot.LogLength += r.Stats.LogLength
+		tot.Snapshots += r.Stats.Snapshots
+		tot.Installs += r.Stats.Installs
+		tot.Chunks += r.Stats.Chunks
+		tot.InstallCrashes += r.Stats.InstallCrashes
+		if r.Stats.Installs > 0 {
+			withInstall++
+		}
 		if r.Violation != nil {
 			failed++
 			if failed <= 5 {
@@ -177,6 +185,10 @@ func sweep(t *testing.T, nodes int, m mode) {
 		nodes, m.name, seeds, failed, time.Since(start).Round(time.Millisecond), tot.Events, tot.MessagesSent,
 		tot.DroppedRandom, tot.DroppedPartiton, tot.DroppedNodeDown, tot.Duplicated,
 		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength, tot.BatchedReadies)
+	if *snapEveryFlag > 0 {
+		t.Logf("compaction every %d applied entries: %d snapshots taken, %d installed on a follower (%d of %d runs had one), %d chunks stored, %d crashes of a node mid-install",
+			*snapEveryFlag, tot.Snapshots, tot.Installs, withInstall, seeds, tot.Chunks, tot.InstallCrashes)
+	}
 	t.Log(ls.String(nodes))
 	// A history with many unresolved appends can defeat the search. That is
 	// inconclusive, not a pass and not a failure, but if it becomes common the
@@ -294,8 +306,8 @@ func TestDifferentSeedsDiffer(t *testing.T) {
 	}
 }
 
-// TestGoldenTraces pins the trace hash of two seeds, with pre-vote and
-// CheckQuorum off and on. The PRNG, the event order
+// TestGoldenTraces pins the trace hash of one seed, with pre-vote and
+// CheckQuorum off and on, and with compaction off and on. The PRNG, the event order
 // and the trace format are all defined in this repo, so these hashes must come
 // out the same on every OS and architecture; a mismatch in CI means platform
 // behaviour (map order, scheduling, formatting) leaked into a run. When the
@@ -306,20 +318,25 @@ func TestGoldenTraces(t *testing.T) {
 		seed  uint64
 		nodes int
 		mode  mode
+		snap  int
 		hash  string
 	}{
-		{1, 3, allModes[0], "e4a36b402a0afcbad33638757a005e9a840934ff8b0e1f850bf5ccb0c4de900b"},
-		{1, 5, allModes[0], "8dfb9385de370fada97ffa44fb0d1e4ac922305b8178f905087e402cc5713675"},
-		{1, 3, allModes[3], "a3f8f20c34d78710328e70b12d1530323d9cc72710c9945226ed5bfc24f4f7da"},
-		{1, 5, allModes[3], "92003ea8bb8955321303bb5e394b53d024dc2f85edd6d06e8d59e9c08071f1d5"},
+		{1, 3, allModes[0], 0, "b4082cf60b70c0f442b4566ee299bcbf68cc7482737ac62e117680b5cf0f3e4b"},
+		{1, 5, allModes[0], 0, "6b5842213964b133ef1b38200d8032dc7a5c3860c8553b8b3705f3424a33ddb3"},
+		{1, 3, allModes[3], 0, "6278c0b97dec8a625128184ea4efec40c2ed98c92f477ef5e98c5ec25afeefb1"},
+		{1, 5, allModes[3], 0, "dc9289bd779ad790cbabe13a2640e44abfa635d479f75167bc78b4518774e0ca"},
+		{1, 3, allModes[0], 8, "104cfd7c0fb0e297a5e593764466ee455f35305f1b1167feaef7f41ef05962bb"},
+		{1, 5, allModes[3], 8, "d7c8c6d93f403c2bcc3707c82adac9f26f8c439531218936617c346de19f819c"},
 	}
 	for _, g := range golden {
-		r := Run(g.mode.config(g.seed, g.nodes))
+		cfg := g.mode.config(g.seed, g.nodes)
+		cfg.SnapshotEvery = g.snap
+		r := Run(cfg)
 		if r.Violation != nil {
 			t.Fatalf("seed %d: %v", g.seed, r.Violation)
 		}
 		if r.TraceHash != g.hash {
-			t.Errorf("seed %d, %d nodes, %s: trace hash %s, golden %s", g.seed, g.nodes, g.mode.name, r.TraceHash, g.hash)
+			t.Errorf("seed %d, %d nodes, %s, compaction every %d: trace hash %s, golden %s", g.seed, g.nodes, g.mode.name, g.snap, r.TraceHash, g.hash)
 		}
 	}
 }
@@ -416,4 +433,25 @@ func TestCompareModes(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestSnapshotsAreExercised guards the sweep against passing without doing
+// anything: with compaction on, runs must take snapshots, send them to nodes
+// that fell behind, move entries in chunks and crash nodes in the middle of it.
+func TestSnapshotsAreExercised(t *testing.T) {
+	var tot Stats
+	for seed := uint64(1); seed <= 60; seed++ {
+		r := Run(Config{Seed: seed, Nodes: 3, PreVote: true, CheckQuorum: true, SnapshotEvery: 8})
+		if r.Violation != nil {
+			t.Fatalf("seed %d: %v", seed, r.Violation)
+		}
+		tot.Snapshots += r.Stats.Snapshots
+		tot.Installs += r.Stats.Installs
+		tot.Chunks += r.Stats.Chunks
+		tot.InstallCrashes += r.Stats.InstallCrashes
+	}
+	if tot.Snapshots == 0 || tot.Installs == 0 || tot.Chunks == 0 || tot.InstallCrashes == 0 {
+		t.Fatalf("a snapshot path went unexercised in 60 seeds: %+v", tot)
+	}
+	t.Logf("60 seeds: %d snapshots, %d installs, %d chunks, %d crashes mid-install", tot.Snapshots, tot.Installs, tot.Chunks, tot.InstallCrashes)
 }

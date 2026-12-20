@@ -30,6 +30,13 @@ const (
 	InvChainRejectNoOp  = "No spurious chain rejection"
 	InvLogTermMonotonic = "Log term monotonicity"
 	InvPanic            = "Panic"
+
+	// Snapshots and the audit store.
+	InvStoreChain       = "Audit store hash-chain validity"
+	InvSnapshotAgrees   = "Snapshots and logs agree with the committed history"
+	InvSnapshotMeta     = "Snapshot meta matches the state it describes"
+	InvSnapshotChain    = "Snapshot transfer joins the receiver's chain"
+	InvAppliedBackwards = "Applied index never goes backwards across a restart"
 )
 
 func viol(inv, format string, args ...any) *Violation {

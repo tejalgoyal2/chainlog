@@ -25,6 +25,9 @@ const (
 	evReply                     // a node's answer reaches a client
 	evTimeout                   // a client gives up waiting for an answer
 	evSettle                    // a node finishes a batch of client proposals
+	evFetch                     // a snapshot transfer request reaches the node holding the entries
+	evChunk                     // a chunk of store entries reaches the node installing a snapshot
+	evInstall                   // a node whose store now holds a snapshot's entries tells its raft node
 )
 
 // event is one scheduled occurrence. Events with equal time run in the order
@@ -39,6 +42,12 @@ type event struct {
 	msg   raft.Message
 	req   int   // evRequest, evReply, evTimeout: index into cluster.reqs
 	rep   reply // evReply: what the node answered
+	// Snapshot transfer. evFetch: node is the source, from the requester and
+	// lo the first index wanted. evChunk: node is the requester and chunk what
+	// the source sent. msg is the MsgSnap the transfer is for.
+	from  int
+	lo    uint64
+	chunk []raft.Entry
 }
 
 type eventQueue []*event
