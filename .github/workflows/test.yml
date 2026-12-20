@@ -31,8 +31,11 @@ jobs:
       - name: unit tests with the race detector
         run: go test -race ./...
 
-      - name: deterministic seed sweep (2000 seeds x 3 and 5 nodes)
+      - name: deterministic seed sweep (2000 seeds x 3 and 5 nodes, compaction every 8 entries)
         run: go test ./sim -run TestSeeds -seeds=2000 -v
+
+      - name: deterministic seed sweep with compaction off (500 seeds x 3 and 5 nodes)
+        run: go test ./sim -run TestSeeds -seeds=500 -snap-every=0 -v
 
       - name: mutation check (the sweep must catch planted bugs)
         run: scripts/mutation-check.sh 500

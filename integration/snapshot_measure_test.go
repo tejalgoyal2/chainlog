@@ -31,6 +31,19 @@ type proxy struct {
 	wg       sync.WaitGroup
 }
 
+// countWriter adds what it writes to n as it goes, so a reader can see the
+// count while a connection is still open.
+type countWriter struct {
+	w io.Writer
+	n *atomic.Uint64
+}
+
+func (c countWriter) Write(b []byte) (int, error) {
+	k, err := c.w.Write(b)
+	c.n.Add(uint64(k))
+	return k, err
+}
+
 func startProxy(t testing.TB, target string) *proxy {
 	p := &proxy{l: listen(t), target: target}
 	p.wg.Add(1)
@@ -51,8 +64,8 @@ func startProxy(t testing.TB, target string) *proxy {
 				}
 				defer s.Close()
 				done := make(chan struct{}, 2)
-				go func() { n, _ := io.Copy(s, c); p.c2s.Add(uint64(n)); s.Close(); done <- struct{}{} }()
-				go func() { n, _ := io.Copy(c, s); p.s2c.Add(uint64(n)); c.Close(); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(countWriter{s, &p.c2s}, c); s.Close(); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(countWriter{c, &p.s2c}, s); c.Close(); done <- struct{}{} }()
 				<-done
 				<-done
 			}()
@@ -131,11 +144,15 @@ func TestMeasureSnapshots(t *testing.T) {
 		t.Skip("set CHAINLOG_MEASURE=1 to run")
 	}
 	t.Logf("machine: %s/%s, %d CPUs, %s; entries of 128 bytes", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version())
-	for _, every := range []uint64{0, 10000} {
-		measureDisk(t, every, measureEntries())
+	if os.Getenv("CHAINLOG_SKIP_DISK") == "" {
+		for _, every := range []uint64{0, 10000} {
+			measureDisk(t, every, measureEntries())
+		}
 	}
-	for _, every := range []uint64{0, 10000} {
-		measureCatchUp(t, every, measureEntries()/5)
+	if os.Getenv("CHAINLOG_SKIP_CATCHUP") == "" {
+		for _, every := range []uint64{0, 10000} {
+			measureCatchUp(t, every, measureEntries()/5)
+		}
 	}
 }
 
@@ -177,9 +194,29 @@ func measureDisk(t *testing.T, every uint64, entries int) {
 		c.stop(t, m)
 	}
 	sort.Slice(restarts, func(i, j int) bool { return restarts[i] < restarts[j] })
-	t.Logf("disk: snapshot-every %d, %d entries in %v (%.0f/s): per node WAL %.1f MB in %.1f files, audit store %.1f MB, total %.1f MB; restart to ready (3 runs) %v %v %v",
+
+	// The same with every node restarted together: from starting the three
+	// processes to the first node reporting every entry applied. This is the
+	// number that can be compared with a build that applies entries only once
+	// a leader has told the node its commit index.
+	var all []time.Duration
+	for i := 0; i < 3; i++ {
+		begin := time.Now()
+		c.startAll(t)
+		if st := waitLength(t, ctx, c.members[0], uint64(entries)); st == nil {
+			t.Fatal("the cluster never reported the length")
+		}
+		all = append(all, time.Since(begin))
+		for _, m := range c.members[1:] {
+			waitLength(t, ctx, m, uint64(entries)) // every node is serving before any is stopped
+		}
+		c.stopAll(t)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+	t.Logf("disk: snapshot-every %d, %d entries in %v (%.0f/s): per node WAL %.1f MB in %.1f files, audit store %.1f MB, total %.1f MB; restart to ready, one node alone (3 runs) %v %v %v; all three nodes (3 runs) %v %v %v",
 		every, entries, took.Round(time.Second), float64(entries)/took.Seconds(),
-		float64(wal/n)/1e6, float64(walFiles)/float64(n), float64(audit/n)/1e6, float64(total/n)/1e6, restarts[0], restarts[1], restarts[2])
+		float64(wal/n)/1e6, float64(walFiles)/float64(n), float64(audit/n)/1e6, float64(total/n)/1e6,
+		restarts[0], restarts[1], restarts[2], all[0], all[1], all[2])
 }
 
 func measureCatchUp(t *testing.T, every uint64, away int) {

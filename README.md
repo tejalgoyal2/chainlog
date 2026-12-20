@@ -6,7 +6,8 @@ write a checksummed write-ahead log with fsync, and survive losing the leader.
 
 - Raft from the paper (Ongaro & Ousterhout, extended version, Figure 2):
   leader election, log replication, the current-term commit rule, persistent
-  state, and the conflict-index optimisation for fast log backtracking.
+  state, the conflict-index optimisation for fast log backtracking, and
+  snapshots with log compaction (section 7).
 - A hash-chained log. Each entry stores `prevHash`, and
   `hash = SHA-256(prevHash || term || index || payload)`. Followers refuse
   entries whose chain does not verify, a node refuses to restart on a log that
@@ -16,6 +17,11 @@ write a checksummed write-ahead log with fsync, and survive losing the leader.
   times out can retry without writing twice.
 - A segmented write-ahead log with CRC-32C records, full fsync, torn-tail
   recovery and a hash-chain check on open.
+- An audit store that keeps every applied entry for good, so the Raft log and
+  the write-ahead log can be compacted behind it without losing one. A
+  follower that fell behind a compaction catches up by fetching only the
+  entries it lacks from the leader's store, and checks that they chain onto its
+  own before it accepts them.
 - Deterministic simulation testing, the approach used by FoundationDB and
   TigerBeetle. One seed fixes every fault and every scheduling decision, and any
   failure replays exactly. Every simulated client history is checked with
@@ -109,8 +115,60 @@ single seeded PRNG and a virtual clock: time is a number that jumps to the next
 event in a queue, so a run of thirty virtual seconds takes a few milliseconds and
 can never flake. The same seed gives a byte-identical event trace, which
 `TestDeterministicTrace` checks by running seeds twice and comparing the full
-traces. `TestGoldenTraces` pins the trace hashes of two seeds, so a leak of
-platform behaviour (map iteration order, scheduling) into a run would fail CI.
+traces. `TestGoldenTraces` pins the trace hashes of one seed at 3 and 5 nodes,
+with pre-vote and CheckQuorum off and on and with compaction off and on, so a
+leak of platform behaviour (map iteration order, scheduling) into a run would
+fail CI.
+
+### Snapshots and the log offset
+
+The core separates the Raft log from the state machine. The Raft log is there to
+replicate. Once an entry is applied the host keeps it in its audit store (see
+Storage), and the core may forget it. For an audit log the entries are the
+point, so compaction never loses one: it only stops the Raft log and the
+write-ahead log from holding every entry a second time and growing for ever.
+
+A `raft.Snapshot` is `{Index, Term, Hash, Meta}`: the last entry the log no
+longer holds, and bytes the host wants to travel with it (the node puts its
+session table there). The log has an offset. `ents[0]` is a sentinel for the
+entry at the snapshot's index, carrying only its term and hash, and
+`ents[i-offset]` is index `i`. With offset 0 it is the sentinel that always stood
+for index 0, so a log that was never compacted is laid out as before. The
+sentinel is what keeps the log-matching check and the hash chain working across
+the boundary: an AppendEntries whose previous entry is the snapshot's last one
+is matched against the sentinel's term and hash, and the first entry after it
+chains from the sentinel's hash.
+
+The host calls `Compact(index, meta)` once the entries up to `index` are durable
+in its store. `index` cannot pass the applied index, and the core drops
+everything up to and including it. `Restored` carries the snapshot and the log
+after it, and `Applied`, how far the host's store already is; a restarted node
+delivers only the entries after that.
+
+When a leader's `next` for a follower falls to or below the offset, the entries
+it would send are gone, and it sends `MsgSnap` with its snapshot instead. The
+message carries metadata only. The core does no I/O and cannot move entries, so
+they travel outside it: the follower's host fetches the range its store lacks
+from the leader's store, checks that the first entry chains from its own last
+hash and that the range ends in the snapshot's hash, makes it durable, and only
+then steps the `MsgSnap` into the core. The core's side is three cases
+(`handleSnap`):
+
+- The snapshot is not ahead of the commit index. Nothing is installed, and the
+  reply says how far the node is, so the leader resumes after it. A stale or
+  duplicated snapshot cannot move a node backwards.
+- The log already holds the snapshot's last entry with the same hash. The
+  commit index moves there and the log stays (section 7 of the paper).
+- Otherwise the log is thrown away and starts after the snapshot, and
+  `Ready.Snapshot` tells the host to record it before it sends the reply.
+
+A held entry with the snapshot's index and term but another hash is refused as a
+chain fault, like any other: honest nodes cannot produce one. An AppendEntries
+that starts below the follower's offset, from a leader that is behind on how far
+the follower compacted, is trimmed to the sentinel after checking that the entry
+at the offset matches. The conflict hints stop at the boundary: the term hint
+never names an index below the first one held, and a leader that gets a hint
+below its own offset sends a snapshot.
 
 ## Storage
 
@@ -126,11 +184,12 @@ a run of records:
 [length uint32][crc32c uint32][type uint8][payload]
 ```
 
-There are three record types: an entry (index, term, prevHash, hash, data), a hard
-state (term, vote) and a truncate (keep entries up to this index). The CRC covers
-the length, type and payload. Truncation is a record, not a rewrite, so it works
-the same inside a segment and across segments, and a written file never changes.
-The cost is that nothing is reclaimed until snapshots exist.
+There are four record types: an entry (index, term, prevHash, hash, data), a hard
+state (term, vote), a truncate (keep entries up to this index) and a snapshot
+(index, term, hash, meta). The CRC covers the length, type and payload.
+Truncation is a record, not a rewrite, so it works the same inside a segment and
+across segments, and a written file never changes. The segments are reclaimed a
+whole file at a time, when a snapshot makes them unnecessary (below).
 
 Durability rules:
 
@@ -150,9 +209,9 @@ Recovery rules in `Open`:
   It is truncated away and logged. Save had not returned for it.
 - A bad record anywhere else is corruption. Open fails and names the segment
   and offset.
-- After replay the hash chain goes through `raft.Verify`. Records that are
-  well-formed but edited (with the CRC recomputed) fail Open with the first bad
-  index.
+- After replay the hash chain goes through `raft.VerifyFrom`, starting at the
+  snapshot's hash. Records that are well-formed but edited (with the CRC
+  recomputed) fail Open with the first bad index.
 - A failed Open does not modify the files.
 
 One case looks like a torn write and is treated as one: a bit flip in the last
@@ -178,8 +237,55 @@ One flush costs about 4 ms whatever the size, so throughput comes from batching:
 64 entries in one Save is 64 times the entries per second of 64 Saves of one.
 Reproduce with `go test ./wal -run xxx -bench Save -benchtime 1000x`.
 
-The simulator's "disk" is still a slice that survives crashes. `wal` is tested
-on its own and through the integration tests, not inside the simulator.
+The simulator's "disk" is still slices that survive crashes. `wal` and `store`
+are tested on their own and through the integration tests, not inside the
+simulator.
+
+### The audit store and compaction
+
+Package `store` is the audit store: every applied entry, in index order, in
+append-only segment files named by their first index (64 MB each), with the
+WAL's record framing and CRC. Nothing in it is ever deleted. `Open` checks every
+CRC and the whole hash chain, cuts a torn final record, and fails with the first
+bad index if the chain does not verify. It remembers the file offset of every
+256th entry, so `Read` starts close to any index; `Read` serves the `Entries`
+call, `Verify`, and the transfer of a snapshot, and is safe while the node
+appends. A node writes entries to the store as it applies them and forces them
+to disk only when it is about to record a snapshot. Between snapshots the WAL
+still holds every entry the store might lose.
+
+The order in which a node compacts is the point. Every `--snapshot-every`
+applied entries (10,000 by default) the node picks a checkpoint: its applied
+index and its session table at that moment. When the applied index is that many
+entries past the checkpoint, the node
+
+1. syncs the store, so every entry up to the checkpoint is on disk there;
+2. tells the core to compact to the checkpoint (`Compact`);
+3. has the WAL write a snapshot record and the hard state again, fsync, and
+   delete the segments that hold no entry above the checkpoint, oldest first
+   and never the active one. The hard state is written again because the
+   segment that held it may be one of those.
+
+The log therefore keeps between N and 2N entries past the snapshot, and a
+follower less than N behind still gets entries, not a snapshot. A log whose
+oldest segments are gone starts at whatever the oldest remaining one holds; replay
+accepts that start and then insists that the snapshot record it reads puts the
+log's start at the snapshot's index, so a segment lost by any other means is an
+error, not a skip. The files still hold up to a segment of entries below the
+snapshot, and entries that were truncated away, so the WAL on disk is somewhat
+larger than the log in memory.
+
+Restart. The node opens the store (checking the chain), opens the WAL (the
+snapshot and the log after it), rebuilds the session table by reading the store
+once, and starts applied at the store's last index. The store is the state
+machine, so entries in it are never applied twice. One case needs care: a crash
+in the middle of a snapshot transfer can leave the store ahead of the log, with
+committed entries fetched and the WAL not yet told. Those entries are committed,
+so the store's last entry becomes the snapshot and the log after it is empty.
+The reverse, a store shorter than the WAL's snapshot, or a snapshot that is not
+the entry the store holds at that index, cannot come from a crash, and the node
+refuses to start.
+
 
 ## Linearizable reads
 
@@ -247,15 +353,40 @@ load each write and each AppendEntries carries many entries. The cap matches
 at most 64 KiB, which keeps the largest message near 16 MiB, under the 32 MiB the
 gRPC servers accept.
 
-The state machine (`node/auditlog.go`) is the applied prefix of the log. Raft
-no-ops stay in it, because they occupy an index and sit in the hash chain.
+The state machine (`node/auditlog.go`) is the applied prefix of the log, kept in
+the audit store (see Storage) with the session table on top. Raft no-ops stay in
+it, because they occupy an index and sit in the hash chain. It holds nothing in
+memory but the session table, so the log can be far longer than RAM.
+
+Snapshots. After applying a batch the loop runs the compaction rule from Storage.
+A node that a leader says needs a snapshot (`MsgSnap`) does not hand the message
+to raft at once. If its store is shorter than the snapshot's index, it starts a
+transfer in a goroutine of its own: one at a time, calling `Fetch` on the node
+that sent the snapshot for the range from its store's length plus one to the
+snapshot's index. Each batch that arrives goes back to the loop, which appends
+it to the store; an entry that is already there must be identical, the first new
+one must chain from the store's last hash, and a batch that does not is refused
+with an error and counted in `Status.InstallErrors`, with nothing overwritten.
+When the range is complete the loop checks that it ends in the snapshot's hash,
+syncs the store, and only then steps the `MsgSnap` into raft. The leader repeats
+the snapshot with every heartbeat until the node answers, so a transfer that
+failed or was dropped starts again from where the store has got to. When raft
+installs the snapshot the node compares the session table in its metadata with
+the one it built from the fetched entries, records the snapshot in the WAL, and
+tells the clients that were waiting on indexes below it to retry; a session
+makes that safe.
 
 `transport` carries two gRPC services. Peers keep one client-streaming call open
 to each other node and push messages down it. Each peer has a bounded queue and
 a goroutine, so a slow or dead peer drops its own messages (Raft treats that as
 loss and retransmits) and cannot slow the loop or the other peers. The client
 service has Append, Read, Status, Verify and Entries (the applied entries from
-an index, which a checker uses to compare the nodes' logs). A node that is not the leader
+an index, which a checker uses to compare the nodes' logs). Entries and Verify
+read the audit store, so they cover the whole log however much of it the Raft log
+has compacted. The peer service also has `Fetch`, a server-streaming call that
+sends a range of the store in responses of about a megabyte; a snapshot transfer
+uses it, on a connection of its own so that a large transfer does not queue
+behind Raft messages. A node that is not the leader
 answers `FAILED_PRECONDITION` and puts the leader's id, when it knows it, in a
 `chainlog-leader` trailer. The `chainlog` command follows that hint when
 `--nodes` gives ids, so it goes to the leader without a lap over the nodes.
@@ -279,8 +410,10 @@ request landed. A client has one request in flight, numbers its requests 1, 2,
 - an older number is stale and fails with `ALREADY_EXISTS`.
 
 Duplicates are decided at apply time from log order, so every replica decides
-the same way, and a node that replays its log after a restart rebuilds the same
-session table with no extra stored state. A retry that arrives after the
+the same way, and a node that restarts rebuilds the same session table from its
+store with no extra stored state. A snapshot carries the table too, as a
+cross-check: a node that installs one compares it with the table it built from
+the entries it fetched. A retry that arrives after the
 original was applied is answered from the table without proposing anything, so
 the log does not grow. That is the common case: a timeout, then a retry some
 milliseconds later.
@@ -308,8 +441,10 @@ ids; and client id 0 means no session, with no protection.
 Three nodes on one machine, one terminal each. `--peers` lists every member
 with the address its peers use; each node serves peer traffic on its own entry
 and the client API on `--client-addr`. `--data-dir` is the node's WAL
-directory, created if needed. Without it a node keeps state in memory and logs a
-warning.
+directory, created if needed, and its `audit` subdirectory is the audit store.
+Without it a node keeps state in memory and logs a warning. `--snapshot-every`
+(default 10000) sets how many applied entries pass between compactions; 0
+never compacts.
 
 ```sh
 go build -o bin/ ./cmd/...
@@ -360,8 +495,11 @@ converge.
 | Delay and reordering | independent random latency per message, plus occasional 50-400 ms spikes |
 | Network partitions | symmetric splits, single-node isolation |
 | Asymmetric partitions | one-way link cuts, nodes that can talk but not listen or the reverse |
-| Crash and restart | the node loses everything not persisted, then reboots from its persisted term, vote and log |
-| Targeted crashes | right after a node grants a vote, right after a leader accepts a command, and on the current leader |
+| Crash and restart | the node loses everything not persisted, then reboots from its persisted term, vote, snapshot, log and audit store |
+| Compaction | every node compacts its log every 8 applied entries (`-snap-every`), keeping the entries in a store that survives crashes |
+| Snapshot transfer | a node that fell behind a compaction is offered a snapshot and pulls the missing entries from the sender's store in chunks of 4. Requests and chunks go through the same drop, duplicate, delay, reorder and partition model as messages, and a chunk addressed to an older incarnation of a node is ignored |
+| Crash during an install | a node is crashed within a few milliseconds of storing a chunk, and between its last chunk and raft hearing of it; the restart finds the store ahead of the log |
+| Targeted crashes | right after a node grants a vote, right after a leader accepts a command, right after a node stores a snapshot chunk, and on the current leader |
 | Clock skew | each node's tick period differs by up to 10% |
 | Held-back proposals | 30% of appends wait a few milliseconds before the node takes a `Ready`, so proposals that arrive meanwhile share one batch |
 
@@ -391,6 +529,11 @@ After every step, in `sim/invariants.go`:
 | Leader Completeness | a leader of term T holds every entry committed in a term before T, checked at election and at every later commit |
 | State Machine Safety | no two nodes apply different entries at one index, including after restarts replay the log |
 | Hash-chain validity | every node's persisted log verifies, checked on each change |
+| Audit store hash-chain validity | every node's store verifies end to end, every 128 events and on every restart |
+| Snapshots and logs agree with the committed history | a snapshot names the entry the cluster committed at its index, checked when it is taken, when it is installed and every 128 events; the entries a compaction drops from the log equal the store's; the logical log rebuilt from the store and the log after the snapshot equals the one the node had before it crashed; a node that is handed an index its store already holds sees the same entry |
+| Snapshot transfer joins the receiver's chain | fetched entries chain onto the receiver's store and end in the snapshot's hash; a break is a violation, because the sender's store is committed history |
+| Snapshot meta matches the state it describes | when a node installs a snapshot, or restarts, the state described by its meta equals the state its store replays to |
+| Applied index never goes backwards across a restart | a restarted node resumes at least as far as it had applied before the crash |
 | No lost acknowledged writes | after healing, every command that was acknowledged as committed is applied on every node |
 | Liveness after heal | the cluster elects a leader and all nodes converge within 30 virtual seconds |
 
@@ -451,6 +594,7 @@ go test ./sim -run TestSeeds -seeds=2000 -modes=on -v    # one setting: off, pre
 go test ./sim -run TestCompareModes -compare -seeds=10000 -seed-start=100000 -modes=off,prevote,checkquorum,on -v
 go test ./sim -run TestSeeds -seeds=10000 -seed-start=100000 -nodes=5 -v
 go test ./sim -run TestSeeds -seeds=2000 -lin-every=0     # invariants only, no Porcupine
+go test ./sim -run TestSeeds -seeds=2000 -snap-every=0    # compaction off; the default is every 8 applied entries
 ```
 
 `-lin-every=N` checks linearizability on every Nth seed (default 1, every seed)
@@ -462,8 +606,18 @@ go test ./sim -run TestReplay -seed=1234 -nodes=5 -modes=on -v
 go test ./sim -run TestReplay -seed=1234 -nodes=5 -modes=on -v -trace-out=trace.txt   # full trace
 ```
 
+The core's table tests cover the log offset arithmetic, terms and hashes at and
+below the boundary, `Compact`, restarting from a snapshot, conflict hints across
+the boundary, a leader that switches to a snapshot when `next` falls below its
+first index, a follower that refuses a stale snapshot, and one that gets a
+snapshot for entries it already holds. `wal`, `store` and `node` have their own:
+snapshot records and segment deletion, a store that is torn, corrupted or edited
+with a fixed-up CRC, and in `node` a lagging follower installing a snapshot,
+restarts after compaction, and `recoverState` on a log that does not reach the
+store.
+
 The integration tests start three real nodes in one process over gRPC on
-loopback, each with a WAL in a temporary directory:
+loopback, each with a WAL and an audit store in a temporary directory:
 
 - `TestReplicationAndFailover`: 100 appends reach every node with identical
   hashes, the leader dies, a new one takes writes, the old one rejoins.
@@ -472,6 +626,11 @@ loopback, each with a WAL in a temporary directory:
   node, append, stop again and compare once more.
 - `TestRetriedAppendDoesNotDuplicate`: a repeated (client, seq) returns the
   original index, before and after a full restart, and the log does not grow.
+- `TestSnapshotsOverGRPC`: compaction every 20 entries, a node stopped while 300
+  are written, then restarted. It must catch up through a snapshot and report
+  one installed and no transfer errors; every node must serve the same 300
+  entries through `Entries`; and a restart of the whole cluster must resume from
+  the stores.
 - `TestReadOverGRPC`: the leader's read covers the last acknowledged write, and
   a follower refuses and names the leader.
 
@@ -970,16 +1129,17 @@ looks like: the next round costs another full timeout.
 
 ```
 raft/    the deterministic core
-  node.go       Step / Tick / Propose / ReadIndex / Ready; election with pre-vote and CheckQuorum, replication, commit rule
-  log.go        in-memory log with the hash chain, conflict detection, unstable suffix
+  node.go       Step / Tick / Propose / ReadIndex / Compact / Ready; election with pre-vote and CheckQuorum, replication, commit rule, snapshots
+  log.go        in-memory log with an offset, the hash chain, conflict detection, unstable suffix
   chain.go      hash function, NewEntry, Verify
-  types.go      Entry, Message, HardState, ReadState, Ready
+  types.go      Entry, Snapshot, Message, HardState, ReadState, Ready
 sim/     the simulator
   cluster.go    virtual clock event loop, hosts the nodes, persists, sends, applies
   faults.go     chaos schedule, crash/restart, healing, final checks
   client.go     simulated clients, client requests, the history
   linearize.go  turns the simulator's history into lincheck's
   network.go    link faults; queue.go event queue; rand.go seeded PRNG; trace.go
+  snapshot.go   compaction, snapshot transfer in chunks, installs and their checks
   invariants.go the checkers
 lincheck/  the sequential model of the log and the Porcupine check, shared by sim and cmd/chaos
 wal/     the on-disk store
@@ -987,11 +1147,14 @@ wal/     the on-disk store
   log.go        Open, Save, Close, segment rotation
   replay.go     replay and the torn-write vs corruption decision
   record.go     record encoding and CRC; sync*.go fsync per platform
+  export.go     the framing and fsync helpers that store shares
+store/   the audit store of applied entries: append-only, hash-chained, never compacted
 node/    runtime around one raft.Node
   node.go       the event loop, the Ready contract, proposal batching
+  snapshot.go   compaction, restart recovery, fetching a snapshot's entries
   client.go     AppendOnce, Read, Status, Verify
   reads.go      ReadIndex bookkeeping and the step-down rule
-  auditlog.go   the state machine and the session table
+  auditlog.go   the state machine over the audit store, and the session table
   payload.go    the entry header with client id and sequence number
   storage.go    the Storage interface and an in-memory implementation
 transport/  gRPC peer streams, client API server, generated code in pb/
@@ -1005,7 +1168,7 @@ cmd/chaos        the real-process fault test driver: workload, faults, final che
   terms.go      polls node terms and leaders during the run
 Dockerfile, docker-compose.yml   the five-node cluster the driver runs against
 .github/workflows/chaos.yml      manual 3-minute chaos run
-integration/     three real nodes over gRPC with a WAL: replication, failover, restart, retries, measurements
+integration/     three real nodes over gRPC with a WAL and an audit store: replication, failover, restart, retries, snapshots, measurements
 scripts/mutation-check.sh
 ```
 
@@ -1014,13 +1177,12 @@ scripts/mutation-check.sh
 In: leader election with pre-vote and CheckQuorum, log replication, the commit
 rule, persistence of term, vote and log on a write-ahead log, the conflict-index
 optimisation, the hash chain, ReadIndex reads, idempotent appends, batching,
-gRPC peers and clients, the simulator with its clients and checkers, and
+snapshots and log compaction with an audit store that keeps every entry, gRPC
+peers and clients, the simulator with its clients and checkers, and
 Porcupine on the client history.
 
 Out for now:
 
-- Snapshots and log compaction. The whole log is kept and replayed after a
-  restart. The log is indexed without an offset today; snapshots will add one.
 - Reads on followers, or forwarding them to the leader.
 - Membership changes. The peer set is fixed at start.
 - Leader leases. Reads use ReadIndex, which costs a heartbeat round a read.
@@ -1038,7 +1200,17 @@ shows at the next entry. Cutting entries off the end of a log cannot be seen
 from the log alone; that needs the head hash anchored somewhere else (a
 checkpoint, another service).
 
+Limits of snapshots. The audit store is never compacted, so disk use grows with
+the log; what compaction bounds is the Raft log and the WAL, to between N and 2N
+entries past the snapshot plus up to a segment (see Storage), and the node's
+memory. A snapshot carries no cluster configuration, because the peer set is
+fixed. A transfer pulls from the node that offered the snapshot and is not rate
+limited. A node that restarts mid-transfer asks again from the end of its store,
+so it does not start over. The entries it fetched are checked against its own
+chain and the snapshot's hash, and a hash that does not match is refused; they are
+not compared with a second node.
+
 ## What is next
 
-Snapshots and log compaction. Network faults that delay and drop instead of
+Network faults that delay and drop instead of
 cutting cleanly (for example `tc netem` inside the containers).
