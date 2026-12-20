@@ -18,10 +18,15 @@ import (
 	"github.com/tejalgoyal2/chainlog/transport/pb"
 )
 
+// maxRecvMsgSize bounds one gRPC message. A leader batches up to 256 entries of
+// up to node.MaxEntryData bytes into one AppendEntries, about 16 MiB, and the
+// gRPC default of 4 MiB would reject a full batch of large entries.
+const maxRecvMsgSize = 32 << 20
+
 // NewServer returns a gRPC server configured for chainlog. Peers send
 // keepalive pings every 10 s, so the policy must allow pings that frequent.
 func NewServer() *grpc.Server {
-	return grpc.NewServer(grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+	return grpc.NewServer(grpc.MaxRecvMsgSize(maxRecvMsgSize), grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 		MinTime:             5 * time.Second,
 		PermitWithoutStream: true,
 	}))
@@ -134,6 +139,8 @@ func toStatus(ctx context.Context, err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, node.ErrOverwritten):
 		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, node.ErrTooLarge):
+		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, node.ErrStopped):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

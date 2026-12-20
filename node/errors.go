@@ -16,6 +16,8 @@ var (
 	// different entry at the same index after a leader change, so the write
 	// did not happen. Retrying cannot duplicate it.
 	ErrOverwritten = errors.New("node: write lost to a leader change")
+	// ErrTooLarge means the entry is bigger than MaxEntryData.
+	ErrTooLarge = errors.New("node: entry too large")
 	// ErrStopped means the node has shut down.
 	ErrStopped = errors.New("node: stopped")
 )

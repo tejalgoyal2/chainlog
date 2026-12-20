@@ -14,21 +14,21 @@ import (
 // did not happen. A context that ends first gives no answer either way; the
 // entry may still commit, so a caller that retries after a timeout can
 // duplicate. A node that is not the leader returns ErrNotLeader.
+//
+// The request goes to the node's proposal queue rather than running as a query,
+// so that every request queued while the loop was busy (usually in a disk
+// write) is proposed before the next Ready: see drainProposals.
 func (n *Node) Append(ctx context.Context, data []byte) (raft.Entry, error) {
-	res, err := ask(ctx, n, func() (<-chan appendResult, error) {
-		idx, term, err := n.rn.Propose(data)
-		if err != nil {
-			if err == raft.ErrNotLeader {
-				return nil, n.notLeader()
-			}
-			return nil, err
-		}
-		ch := make(chan appendResult, 1)
-		n.waiters[idx] = waiter{term: term, res: ch}
-		return ch, nil
-	})
-	if err != nil {
-		return raft.Entry{}, err
+	if len(data) > MaxEntryData {
+		return raft.Entry{}, ErrTooLarge
+	}
+	res := make(chan appendResult, 1)
+	select {
+	case n.proposals <- proposal{data: data, res: res}:
+	case <-ctx.Done():
+		return raft.Entry{}, ctx.Err()
+	case <-n.done:
+		return raft.Entry{}, ErrStopped
 	}
 	select {
 	case r := <-res:

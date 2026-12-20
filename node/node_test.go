@@ -501,3 +501,65 @@ func TestReadFailsWhenLeaderIsDeposed(t *testing.T) {
 		t.Fatal("the deposed leader never failed its read")
 	}
 }
+
+// slowStorage counts Save calls and takes a fixed time for each, like a disk
+// that fsyncs.
+type slowStorage struct {
+	MemStorage
+	delay time.Duration
+	mu    sync.Mutex
+	saves int
+}
+
+func (s *slowStorage) Save(hs *raft.HardState, ents []raft.Entry) error {
+	s.mu.Lock()
+	s.saves++
+	s.mu.Unlock()
+	time.Sleep(s.delay)
+	return s.MemStorage.Save(hs, ents)
+}
+
+// Appends that arrive while the loop is in a disk write are saved together:
+// many clients cost far fewer writes than one write each.
+func TestConcurrentAppendsShareDiskWrites(t *testing.T) {
+	store := &slowStorage{delay: 5 * time.Millisecond}
+	n, err := New(Config{
+		ID: 1, Peers: []raft.ID{1},
+		TickInterval: time.Millisecond, ElectionTicks: 5, HeartbeatTicks: 1,
+		Storage: store, Transport: funcTransport(func(raft.Message) {}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- n.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "leader", func() bool {
+		st, err := n.Status(ctx)
+		return err == nil && st.State == raft.Leader
+	})
+
+	store.mu.Lock()
+	before := store.saves
+	store.mu.Unlock()
+	const clients = 200
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := n.Append(ctx, []byte(fmt.Sprintf("event-%d", i))); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	store.mu.Lock()
+	saves := store.saves - before
+	store.mu.Unlock()
+	if saves > clients/4 {
+		t.Fatalf("%d appends took %d disk writes, want at most %d", clients, saves, clients/4)
+	}
+	t.Logf("%d concurrent appends took %d disk writes", clients, saves)
+}

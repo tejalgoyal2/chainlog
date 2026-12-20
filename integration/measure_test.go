@@ -18,8 +18,9 @@ import (
 //	CHAINLOG_MEASURE=1 go test -run TestMeasure -v -count=1 ./integration/
 //
 // Run it without -race for numbers worth quoting. Everything is one process on
-// loopback with in-memory storage, so it measures the consensus and gRPC path,
-// not disk.
+// loopback, and each node writes a real write-ahead log with full fsync in a
+// temporary directory, so the numbers include the disk of the machine it runs
+// on.
 func TestMeasure(t *testing.T) {
 	if os.Getenv("CHAINLOG_MEASURE") != "1" {
 		t.Skip("set CHAINLOG_MEASURE=1 to run")
@@ -31,8 +32,9 @@ func TestMeasure(t *testing.T) {
 	if os.Getenv("CHAINLOG_SKIP_FAILOVER") == "" {
 		measureFailover(t, 30)
 	}
-	measureThroughput(t, 1, 5*time.Second)
-	measureThroughput(t, 16, 5*time.Second)
+	for _, clients := range []int{1, 16, 64} {
+		measureThroughput(t, clients, 5*time.Second)
+	}
 }
 
 // measureFailover stops the leader and times how long until an append succeeds,

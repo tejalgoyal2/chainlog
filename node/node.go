@@ -52,9 +52,21 @@ type Config struct {
 // and never on the raft loop.
 const inboxSize = 1024
 
-// maxBatch caps how many queued inputs one pass handles before it runs Ready,
-// so a flood of requests cannot starve persistence and replication.
+// maxBatch caps how many queued peer messages and queries one pass handles
+// before it runs Ready, so a flood of them cannot starve persistence and
+// replication.
 const maxBatch = 128
+
+// maxProposals caps how many queued client proposals one pass takes before it
+// runs Ready. That is the group-commit size: all of them share one Save and,
+// per peer, one AppendEntries. It is also raft's MaxEntriesPerMsg, so a full
+// batch fits in a single message.
+const maxProposals = 256
+
+// MaxEntryData is the largest entry payload Append accepts. With maxProposals
+// entries per message it keeps one AppendEntries near 16 MiB at worst, under
+// the limit the transport sets on peer streams.
+const MaxEntryData = 64 << 10
 
 // Node is the runtime around one raft.Node.
 type Node struct {
@@ -62,9 +74,10 @@ type Node struct {
 	log *slog.Logger
 	rn  *raft.Node
 
-	inbox   chan raft.Message
-	queries chan func()
-	done    chan struct{} // closed when Run returns
+	inbox     chan raft.Message
+	proposals chan proposal
+	queries   chan func()
+	done      chan struct{} // closed when Run returns
 
 	// Owned by the Run goroutine.
 	sm      auditLog
@@ -74,6 +87,13 @@ type Node struct {
 	state   raft.State
 	leader  raft.ID
 	term    uint64
+}
+
+// proposal is a client Append handed to the loop. res receives the result of
+// the proposal: an immediate error, or the applied entry later.
+type proposal struct {
+	data []byte
+	res  chan<- appendResult
 }
 
 // waiter is a client Append waiting for its entry to be applied.
@@ -99,10 +119,11 @@ func New(cfg Config) (*Node, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	rn, err := raft.New(raft.Config{
-		ID:            cfg.ID,
-		Peers:         cfg.Peers,
-		ElectionTick:  cfg.ElectionTicks,
-		HeartbeatTick: cfg.HeartbeatTicks,
+		ID:               cfg.ID,
+		Peers:            cfg.Peers,
+		ElectionTick:     cfg.ElectionTicks,
+		HeartbeatTick:    cfg.HeartbeatTicks,
+		MaxEntriesPerMsg: maxProposals,
 		// Election timeouts only need to differ between nodes. The loop
 		// goroutine is the sole user of this source, so it needs no lock.
 		Rand: rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)<<32)),
@@ -111,14 +132,15 @@ func New(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	return &Node{
-		cfg:     cfg,
-		log:     cfg.Logger.With("node", uint64(cfg.ID)),
-		rn:      rn,
-		inbox:   make(chan raft.Message, inboxSize),
-		queries: make(chan func()),
-		done:    make(chan struct{}),
-		waiters: make(map[uint64]waiter),
-		reads:   make(map[string]*pendingRead),
+		cfg:       cfg,
+		log:       cfg.Logger.With("node", uint64(cfg.ID)),
+		rn:        rn,
+		inbox:     make(chan raft.Message, inboxSize),
+		proposals: make(chan proposal, maxProposals),
+		queries:   make(chan func()),
+		done:      make(chan struct{}),
+		waiters:   make(map[uint64]waiter),
+		reads:     make(map[string]*pendingRead),
 	}, nil
 }
 
@@ -169,6 +191,8 @@ func (n *Node) Run(ctx context.Context) (err error) {
 			n.rn.Tick()
 		case m := <-n.inbox:
 			n.rn.Step(m)
+		case p := <-n.proposals:
+			n.propose(p)
 		case f := <-n.queries:
 			f()
 		}
@@ -180,9 +204,20 @@ func (n *Node) Run(ctx context.Context) (err error) {
 	}
 }
 
-// drainInputs handles whatever is already queued, up to maxBatch, so one disk
-// write and one round of messages covers many client requests.
+// drainInputs handles whatever is already queued, so one disk write and one
+// round of messages covers many requests. Proposals come first and have their
+// own cap: with the inbox full of acknowledgements they would otherwise be
+// held back, and a batch is only as large as the proposals taken here.
 func (n *Node) drainInputs() {
+	for i := 0; i < maxProposals; i++ {
+		select {
+		case p := <-n.proposals:
+			n.propose(p)
+			continue
+		default:
+		}
+		break
+	}
 	for i := 0; i < maxBatch; i++ {
 		select {
 		case m := <-n.inbox:
@@ -193,6 +228,20 @@ func (n *Node) drainInputs() {
 			return
 		}
 	}
+}
+
+// propose hands one client entry to raft and parks the client until the entry
+// is applied. Raft only logs it; nothing is sent until the next Ready.
+func (n *Node) propose(p proposal) {
+	idx, term, err := n.rn.Propose(p.data)
+	if err != nil {
+		if err == raft.ErrNotLeader {
+			err = n.notLeader()
+		}
+		p.res <- appendResult{err: err}
+		return
+	}
+	n.waiters[idx] = waiter{term: term, res: p.res}
 }
 
 // ready runs the Ready contract until the node has nothing left to say.

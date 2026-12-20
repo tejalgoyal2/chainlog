@@ -159,3 +159,41 @@ func TestStaleRejectionDoesNotMoveNextIndexForward(t *testing.T) {
 		t.Fatalf("a stale rejection changed nextIndex to %d", n.next[p])
 	}
 }
+
+// Entries proposed between two Ready calls go out in one AppendEntries per
+// peer, not one per Propose, and a long backlog is cut at MaxEntriesPerMsg.
+func TestProposalsBetweenReadiesShareOneAppend(t *testing.T) {
+	n := newTestNode(t, 1, 3, HardState{})
+	become(t, n)
+	n.Ready() // discard the election traffic
+	n.cfg.MaxEntriesPerMsg = 8
+
+	for i := 0; i < 20; i++ {
+		if _, _, err := n.Propose([]byte{byte(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !n.HasReady() {
+		t.Fatal("proposals left nothing to send")
+	}
+	rd := n.Ready()
+	perPeer := map[ID]int{}
+	for _, m := range rd.Messages {
+		if m.Type != MsgApp {
+			t.Fatalf("unexpected %v", m.Type)
+		}
+		perPeer[m.To]++
+		if len(m.Entries) != 8 {
+			t.Fatalf("append to %d carries %d entries, want 8 (MaxEntriesPerMsg)", m.To, len(m.Entries))
+		}
+	}
+	if perPeer[2] != 1 || perPeer[3] != 1 {
+		t.Fatalf("appends per peer = %v, want exactly one each", perPeer)
+	}
+	if len(rd.Entries) != 20 {
+		t.Fatalf("Ready.Entries = %d, want all 20 proposals to be saved together", len(rd.Entries))
+	}
+	if n.HasReady() {
+		t.Fatal("Ready left work behind")
+	}
+}

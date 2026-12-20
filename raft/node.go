@@ -108,6 +108,11 @@ type Node struct {
 	round      *readRound // the round in flight, or nil
 	readStates []ReadState
 
+	// appendDue is set by Propose: the leader owes its followers an
+	// AppendEntries, and Ready sends one per peer for however many entries
+	// were proposed since the last Ready. See Propose.
+	appendDue bool
+
 	msgs         []Message
 	persisted    HardState
 	chainRejects int
@@ -194,6 +199,13 @@ func (n *Node) Tick() {
 // Propose appends a client command to the log if this node is the leader and
 // returns the position it was given. The command is not committed yet: that is
 // known only when it later appears in Ready.CommittedEntries.
+//
+// Propose does not send anything. It records that followers are owed entries,
+// and the next Ready carries one AppendEntries per peer for everything proposed
+// since the last one. A host that calls Propose for each of many queued client
+// requests before taking a Ready therefore replicates them all in one message
+// per peer (up to MaxEntriesPerMsg) and one disk write, instead of one of each
+// per request.
 func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	if len(data) == 0 {
 		return 0, 0, ErrEmptyCommand
@@ -205,7 +217,7 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	n.match[n.self] = e.Index
 	n.next[n.self] = e.Index + 1
 	n.maybeCommit()
-	n.broadcastAppend()
+	n.appendDue = true
 	return e.Index, e.Term, nil
 }
 
@@ -374,12 +386,15 @@ func (n *Node) Step(m Message) {
 
 // HasReady reports whether Ready would return anything.
 func (n *Node) HasReady() bool {
-	return len(n.msgs) > 0 || len(n.readStates) > 0 || n.log.unstable != 0 || n.commit > n.applied || n.hardState() != n.persisted
+	return len(n.msgs) > 0 || n.appendDue || len(n.readStates) > 0 || n.log.unstable != 0 || n.commit > n.applied || n.hardState() != n.persisted
 }
 
 // Ready drains the node's pending output. See the Ready type for the contract.
 func (n *Node) Ready() Ready {
 	var rd Ready
+	if n.appendDue {
+		n.broadcastAppend() // clears appendDue
+	}
 	if hs := n.hardState(); hs != n.persisted {
 		rd.HardState = &hs
 		n.persisted = hs
@@ -418,6 +433,7 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	// Reads that were waiting on this leader are abandoned: it no longer knows
 	// it can answer them. The host fails them.
 	n.readQueue, n.round = nil, nil
+	n.appendDue = false
 	n.resetElectionTimer()
 }
 
@@ -617,7 +633,10 @@ func (n *Node) maybeCommit() {
 	n.broadcastAppend() // tell followers right away instead of at the next heartbeat
 }
 
+// broadcastAppend sends every peer the entries it is missing. It covers
+// anything Propose owed, so it clears appendDue.
 func (n *Node) broadcastAppend() {
+	n.appendDue = false
 	for i := range n.peers {
 		if i != n.self {
 			n.sendAppend(i)
