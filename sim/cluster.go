@@ -54,8 +54,11 @@ type Stats struct {
 	Crashes         int
 	LeaderElections int
 	MaxTerm         uint64
-	CommandsSent    int
-	CommandsAcked   int
+	CommandsSent    int // append attempts, including retries
+	CommandsAcked   int // commands applied somewhere
+	Ops             int // client operations in the history
+	TimedOutAppends int // append attempts whose outcome the client never learned
+	PendingOps      int // of those, the ones that were applied (they stay in the history, unreturned)
 	LogLength       int // committed entries at the end, including no-ops
 }
 
@@ -67,7 +70,10 @@ type Result struct {
 	Stats     Stats
 	EndTime   Time
 	Violation *Violation // nil if every invariant held
-	Tail      []string   // last trace lines, to read around a failure
+	// History is what the clients saw, in virtual time. Check it with
+	// CheckLinearizable.
+	History []Op
+	Tail    []string // last trace lines, to read around a failure
 }
 
 const (
@@ -94,6 +100,15 @@ type simNode struct {
 	applied uint64
 	tip     raft.Hash
 	has     []bool // has[cmd]: the command was applied here
+	// The client-visible state: how many commands were applied and a digest
+	// chained over their ids in order (see chainDigest).
+	cn int
+	cd raft.Hash
+
+	// Client requests this node is working on. They live in memory only, so a
+	// crash forgets them and the client's timeout is what ends the wait.
+	props []proposal    // appends proposed here, waiting to be applied
+	reads []pendingRead // reads waiting for ReadIndex and then for apply
 
 	lastCommit uint64
 	isLeader   bool
@@ -117,15 +132,15 @@ type cluster struct {
 	chaosRng  *Rand
 	clientRng *Rand
 
-	cmds     []cmdState // cmds[id-1]
-	pending  uint64     // command being retried, 0 if none
-	tries    int
-	hint     int // node the client believes leads
+	cmds    []cmdState // cmds[id-1]
+	clients []client
+	reqs    []clientReq // every attempt any client made; an index is its id
+	hist    []Op
+
 	healAt   Time
 	deadline Time
 	healed   bool
-	clientOn bool
-	stopAt   Time // clients stop submitting at this time
+	stopAt   Time // clients stop starting new operations at this time
 
 	// Targeted crash points, in permille, set by the chaos process: crash a node
 	// moments after it grants a vote, or moments after a leader takes a command.
@@ -144,7 +159,6 @@ func Run(cfg Config) (res Result) {
 		chaosRng:  Stream(cfg.Seed, "chaos", 0),
 		clientRng: Stream(cfg.Seed, "client", 0),
 		net:       newNetwork(cfg.Nodes, Stream(cfg.Seed, "net", 0)),
-		clientOn:  true,
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -168,9 +182,10 @@ func (c *cluster) result() Result {
 		}
 	}
 	c.stats.LogLength = committed
+	c.closeHistory()
 	return Result{
 		Seed: c.cfg.Seed, Nodes: c.cfg.Nodes, TraceHash: c.tr.sum(), Stats: c.stats,
-		EndTime: c.now, Violation: c.viol, Tail: c.tr.tail(),
+		EndTime: c.now, Violation: c.viol, Tail: c.tr.tail(), History: c.hist,
 	}
 }
 
@@ -210,7 +225,11 @@ func (c *cluster) boot() {
 	for i := range c.nodes {
 		c.startNode(i)
 	}
-	c.push(event{at: Time(c.clientRng.Range(50, 200)), kind: evClient})
+	c.clients = make([]client, numClients)
+	for k := range c.clients {
+		c.clients[k] = client{hint: -1, cur: -1}
+		c.push(event{at: Time(c.clientRng.Range(50, 200)), kind: evClient, node: k})
+	}
 	c.push(event{at: Time(c.chaosRng.Range(300, 1200)), kind: evChaos})
 	c.healAt = c.cfg.ChaosFor
 	c.stopAt = c.healAt + 3_000
@@ -237,6 +256,7 @@ func (c *cluster) startNode(i int) {
 	}
 	n.node, n.up = rn, true
 	n.applied, n.tip, n.lastCommit, n.isLeader = 0, raft.Hash{}, 0, false
+	n.cn, n.cd, n.props, n.reads = 0, raft.Hash{}, nil, nil
 	n.has = n.has[:0]
 	n.epoch++
 	c.push(event{at: c.now + Time(n.rng.Range(1, int(n.tickEvery))), kind: evTick, node: i, epoch: n.epoch})
@@ -258,7 +278,13 @@ func (c *cluster) loop() {
 		case evDeliver:
 			c.onDeliver(ev)
 		case evClient:
-			c.onClient()
+			c.onClient(ev.node)
+		case evRequest:
+			c.onRequest(ev.req)
+		case evReply:
+			c.onReply(ev.req, ev.rep)
+		case evTimeout:
+			c.onTimeout(ev.req)
 		case evChaos:
 			c.onChaos()
 		case evCrash:
@@ -353,6 +379,9 @@ func (c *cluster) settle(i int) {
 		}
 		c.tr.printf(c.now, "ready n%d term=%d vote=%d persist-from=%d out=%d apply=%d",
 			n.id, n.hs.Term, n.hs.VotedFor, persistFrom, len(rd.Messages), len(rd.CommittedEntries))
+		for _, rs := range rd.ReadStates {
+			c.readConfirmed(i, rs)
+		}
 		for _, m := range rd.Messages {
 			c.send(m)
 			if m.Type == raft.MsgVoteResp && m.Granted {
@@ -365,6 +394,7 @@ func (c *cluster) settle(i int) {
 		for _, e := range rd.CommittedEntries {
 			c.apply(i, e)
 		}
+		c.serveReads(i)
 	}
 	if c.viol == nil {
 		c.observe(i)
@@ -393,6 +423,7 @@ func (c *cluster) observe(i int) {
 		c.failV(c.chk.observeLeader(n.id, st.Term, n.log))
 	} else if st.State != raft.Leader {
 		n.isLeader = false
+		c.failUnconfirmedReads(i)
 	}
 	if st.Commit > n.lastCommit {
 		c.failV(c.chk.observeCommit(n.id, st.Term, n.lastCommit+1, st.Commit, n.log, c.leaders()))
@@ -426,10 +457,12 @@ func (c *cluster) apply(i int, e raft.Entry) {
 	}
 	n.applied, n.tip = e.Index, e.Hash
 	c.failV(c.chk.observeApply(n.id, e))
+	c.answerProposal(i, e)
 	if e.IsNoop() {
 		return
 	}
 	id := cmdID(e.Data)
+	n.cn, n.cd = n.cn+1, chainDigest(n.cd, id)
 	for uint64(len(n.has)) <= id {
 		n.has = append(n.has, false)
 	}
