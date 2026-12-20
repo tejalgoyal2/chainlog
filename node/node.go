@@ -18,9 +18,11 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 )
 
 // Transport carries Raft messages to peers. Send must not block and may drop
@@ -28,6 +30,15 @@ import (
 // would stall the loop that owns the node.
 type Transport interface {
 	Send(m raft.Message)
+}
+
+// Fetcher reads entries from another node's audit store, which is how a node
+// that needs a snapshot gets the entries it is missing.
+type Fetcher interface {
+	// Fetch calls fn with consecutive batches of the entries from index lo
+	// through hi, read from node `from`, and returns once it has delivered them
+	// all, fn has returned an error, or ctx has ended.
+	Fetch(ctx context.Context, from raft.ID, lo, hi uint64, fn func([]raft.Entry) error) error
 }
 
 // Config configures a Node.
@@ -48,6 +59,18 @@ type Config struct {
 	Restored  raft.Restored // state loaded from Storage at startup
 	Transport Transport
 	Logger    *slog.Logger // nil discards logs
+
+	// Audit is the store of applied entries. Nil means an empty in-memory one.
+	// It must be the store the node's WAL was used with: see recover.
+	Audit store.Store
+	// SnapshotEvery compacts the Raft log and the WAL once this many entries
+	// sit between the last snapshot and the applied index; the entries stay in
+	// the audit store. Zero never compacts.
+	SnapshotEvery uint64
+	// Fetcher moves store entries from the leader when this node needs a
+	// snapshot. It may be nil on a node that never falls that far behind, but
+	// such a node cannot catch up from a leader that has compacted.
+	Fetcher Fetcher
 }
 
 // inboxSize bounds queued peer messages. When it is full Step blocks its
@@ -83,13 +106,31 @@ type Node struct {
 	done      chan struct{} // closed when Run returns
 
 	// Owned by the Run goroutine.
-	sm      auditLog
+	sm       auditLog
+	ckpt     *checkpoint // a snapshot point waiting for the log to move on
+	fetching bool        // a snapshot transfer is running
+
+	snapshots, installed, installErrors uint64
+
+	fetchCtx    context.Context
+	cancelFetch context.CancelFunc
+	fetchWG     sync.WaitGroup
+
 	waiters map[uint64]waiter       // proposed index -> client waiting for it
 	reads   map[string]*pendingRead // ReadIndex context -> client Read waiting
 	readSeq uint64
 	state   raft.State
 	leader  raft.ID
 	term    uint64
+}
+
+// checkpoint is a snapshot point the node has chosen but not yet applied to its
+// log. The log is compacted up to it once SnapshotEvery more entries have been
+// applied, so a follower that is only a little behind still gets entries and not
+// a snapshot.
+type checkpoint struct {
+	index uint64
+	meta  []byte
 }
 
 // proposal is a client Append handed to the loop. res receives the result of
@@ -123,6 +164,24 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Audit == nil {
+		cfg.Audit = store.NewMem()
+	}
+	sm := auditLog{st: cfg.Audit}
+	if err := sm.rebuild(); err != nil {
+		return nil, err
+	}
+	restored, rewrite, err := recoverState(cfg.Restored, &sm)
+	if err != nil {
+		return nil, err
+	}
+	if rewrite != nil {
+		cfg.Logger.Warn("the log does not reach the audit store: the store's last entry becomes the snapshot",
+			"index", rewrite.Index)
+		if err := cfg.Storage.SaveSnapshot(*rewrite); err != nil {
+			return nil, err
+		}
+	}
 	rn, err := raft.New(raft.Config{
 		ID:               cfg.ID,
 		Peers:            cfg.Peers,
@@ -134,11 +193,12 @@ func New(cfg Config) (*Node, error) {
 		// Election timeouts only need to differ between nodes. The loop
 		// goroutine is the sole user of this source, so it needs no lock.
 		Rand: rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)<<32)),
-	}, cfg.Restored)
+	}, restored)
 	if err != nil {
 		return nil, err
 	}
 	return &Node{
+		sm:        sm,
 		cfg:       cfg,
 		log:       cfg.Logger.With("node", uint64(cfg.ID)),
 		rn:        rn,
@@ -176,9 +236,15 @@ func (n *Node) Done() <-chan struct{} { return n.done }
 // (a failed Save, or an applied entry out of order). Cancellation returns nil.
 // It closes the Storage before returning.
 func (n *Node) Run(ctx context.Context) (err error) {
+	n.fetchCtx, n.cancelFetch = context.WithCancel(ctx)
 	defer func() {
+		n.cancelFetch()
 		close(n.done)
+		n.fetchWG.Wait() // snapshot transfers end with the node
 		if cerr := n.cfg.Storage.Close(); err == nil {
+			err = cerr
+		}
+		if cerr := n.sm.st.Close(); err == nil {
 			err = cerr
 		}
 	}()
@@ -197,7 +263,7 @@ func (n *Node) Run(ctx context.Context) (err error) {
 		case <-ticker.C:
 			n.rn.Tick()
 		case m := <-n.inbox:
-			n.rn.Step(m)
+			n.step(m)
 		case p := <-n.proposals:
 			n.propose(p)
 		case f := <-n.queries:
@@ -228,7 +294,7 @@ func (n *Node) drainInputs() {
 	for i := 0; i < maxBatch; i++ {
 		select {
 		case m := <-n.inbox:
-			n.rn.Step(m)
+			n.step(m)
 		case f := <-n.queries:
 			f()
 		default:
@@ -265,7 +331,14 @@ func (n *Node) ready() error {
 		rd := n.rn.Ready()
 
 		// 1. Durable before anything leaves the node: a vote or an entry we
-		// acknowledge must survive a crash right after the send.
+		// acknowledge must survive a crash right after the send. A snapshot
+		// goes first: the entries after it only make sense once the log is
+		// known to start there.
+		if rd.Snapshot != nil {
+			if err := n.adopted(*rd.Snapshot); err != nil {
+				return err
+			}
+		}
 		if rd.HardState != nil || len(rd.Entries) > 0 {
 			if err := n.cfg.Storage.Save(rd.HardState, rd.Entries); err != nil {
 				return fmt.Errorf("node: save: %w", err)
@@ -282,6 +355,12 @@ func (n *Node) ready() error {
 				return err
 			}
 			n.resolve(e, o, orig)
+		}
+		if err := n.sm.st.Flush(); err != nil {
+			return fmt.Errorf("node: audit store: %w", err)
+		}
+		if err := n.maybeCompact(); err != nil {
+			return err
 		}
 		// 5. Reads whose leadership check passed wait for the apply above, then
 		// answer. Anything still waiting from a leadership that has ended fails.
@@ -304,6 +383,10 @@ func (n *Node) resolve(e raft.Entry, o outcome, orig raft.Entry) {
 	delete(n.waiters, e.Index)
 	if e.Term != w.term {
 		w.res <- appendResult{err: ErrOverwritten}
+		return
+	}
+	if o == ingested {
+		w.res <- appendResult{err: n.notLeader()} // applied by a snapshot transfer: the outcome was not kept
 		return
 	}
 	if o == fresh {

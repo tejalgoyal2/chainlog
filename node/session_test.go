@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 )
 
 // chainOf builds a valid hash chain of client entries, one per (client, seq).
@@ -32,7 +33,7 @@ func TestAuditLogClassifiesRepeats(t *testing.T) {
 		[2]uint64{8, 1}, [2]uint64{0, 5}, [2]uint64{0, 5},
 	)
 	want := []outcome{fresh, duplicate, fresh, stale, duplicate, fresh, fresh, fresh}
-	var a auditLog
+	a := auditLog{st: store.NewMem()}
 	for i, e := range ents {
 		o, orig, err := a.apply(e)
 		if err != nil {
@@ -52,12 +53,13 @@ func TestAuditLogClassifiesRepeats(t *testing.T) {
 	if a.dups != 3 {
 		t.Fatalf("dups = %d, want 3", a.dups)
 	}
-	if a.length() != uint64(len(ents)) || raft.Verify(a.ents) != nil {
+	if _, bad, err := store.Verify(a.st, a.length()); a.length() != uint64(len(ents)) || bad != nil || err != nil {
 		t.Fatal("duplicates must stay in the log and keep the chain valid")
 	}
 
-	// Replaying the same log, as a restarted node does, reaches the same state.
-	var b auditLog
+	// Another replica applying the same log reaches the same state, and so does
+	// a restarted node that rebuilds its table from the store.
+	b := auditLog{st: store.NewMem()}
 	for _, e := range ents {
 		if _, _, err := b.apply(e); err != nil {
 			t.Fatal(err)
@@ -65,6 +67,16 @@ func TestAuditLogClassifiesRepeats(t *testing.T) {
 	}
 	if !reflect.DeepEqual(a.sessions, b.sessions) || a.dups != b.dups {
 		t.Fatal("replay produced a different session table")
+	}
+	c := auditLog{st: a.st}
+	if err := c.rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.sessions, c.sessions) || a.dups != c.dups {
+		t.Fatal("rebuilding from the store produced a different session table")
+	}
+	if !a.sessionsMatch(b.encodeSessions()) {
+		t.Fatal("two nodes with the same table encode it differently")
 	}
 }
 

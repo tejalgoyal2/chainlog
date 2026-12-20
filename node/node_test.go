@@ -11,6 +11,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -24,6 +25,31 @@ type memNet struct {
 	mu      sync.Mutex
 	nodes   map[raft.ID]*Node
 	blocked map[raft.ID]bool
+}
+
+// Fetch implements Fetcher by reading the sender's store in small batches, so a
+// transfer takes several round trips. A blocked node cannot be fetched from.
+func (mn *memNet) Fetch(ctx context.Context, from raft.ID, lo, hi uint64, fn func([]raft.Entry) error) error {
+	for lo <= hi {
+		mn.mu.Lock()
+		src, down := mn.nodes[from], mn.blocked[from]
+		mn.mu.Unlock()
+		if src == nil || down {
+			return errors.New("memnet: source unreachable")
+		}
+		ents, err := src.Entries(ctx, lo, int(min(5, hi-lo+1)))
+		if err != nil {
+			return err
+		}
+		if len(ents) == 0 {
+			return errors.New("memnet: source has no more entries")
+		}
+		if err := fn(ents); err != nil {
+			return err
+		}
+		lo += uint64(len(ents))
+	}
+	return nil
 }
 
 type memEnd struct {
@@ -65,14 +91,21 @@ type testNode struct {
 }
 
 type testCluster struct {
-	t     *testing.T
-	net   *memNet
-	ids   []raft.ID
-	nodes map[raft.ID]*testNode
+	t         *testing.T
+	net       *memNet
+	ids       []raft.ID
+	nodes     map[raft.ID]*testNode
+	audits    map[raft.ID]*store.Mem // survives a restart, like the disk would
+	snapEvery uint64
 }
 
-func newCluster(t *testing.T, size int) *testCluster {
-	c := &testCluster{t: t, net: &memNet{nodes: map[raft.ID]*Node{}, blocked: map[raft.ID]bool{}}, nodes: map[raft.ID]*testNode{}}
+func newCluster(t *testing.T, size int) *testCluster { return newClusterWith(t, size, 0) }
+
+// newClusterWith makes every node compact once snapEvery entries are applied
+// past its last snapshot.
+func newClusterWith(t *testing.T, size int, snapEvery uint64) *testCluster {
+	c := &testCluster{t: t, net: &memNet{nodes: map[raft.ID]*Node{}, blocked: map[raft.ID]bool{}}, nodes: map[raft.ID]*testNode{},
+		audits: map[raft.ID]*store.Mem{}, snapEvery: snapEvery}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, raft.ID(i))
 	}
@@ -88,10 +121,14 @@ func newCluster(t *testing.T, size int) *testCluster {
 }
 
 func (c *testCluster) start(id raft.ID, store *MemStorage) {
+	if c.audits[id] == nil {
+		c.audits[id] = storeMem()
+	}
 	n, err := New(Config{
 		ID: id, Peers: c.ids,
 		TickInterval: 2 * time.Millisecond, ElectionTicks: 10, HeartbeatTicks: 2,
 		Storage: store, Restored: store.Restored(), Transport: memEnd{c.net, id},
+		Audit: c.audits[id], SnapshotEvery: c.snapEvery, Fetcher: c.net,
 	})
 	if err != nil {
 		c.t.Fatal(err)
@@ -299,6 +336,8 @@ func TestStoppedNodeRejectsClients(t *testing.T) {
 }
 
 // Messages leave the node only after Save has returned.
+func storeMem() *store.Mem { return store.NewMem() }
+
 func TestSaveBeforeSend(t *testing.T) {
 	var mu sync.Mutex
 	saved := map[uint64]bool{} // entry index -> saved
@@ -368,14 +407,15 @@ func (o *orderStorage) Save(hs *raft.HardState, ents []raft.Entry) error {
 	o.onSave(hs, ents)
 	return nil
 }
-func (o *orderStorage) Close() error { return nil }
+func (o *orderStorage) SaveSnapshot(raft.Snapshot) error { return nil }
+func (o *orderStorage) Close() error                     { return nil }
 
 type funcTransport func(raft.Message)
 
 func (f funcTransport) Send(m raft.Message) { f(m) }
 
-func TestAuditLogDetectsTamper(t *testing.T) {
-	var a auditLog
+func TestAuditLogRefusesWhatDoesNotChain(t *testing.T) {
+	a := auditLog{st: store.NewMem()}
 	prev := raft.Hash{}
 	for i := uint64(1); i <= 5; i++ {
 		e := raft.NewEntry(prev, 1, i, []byte{byte(i)})
@@ -384,15 +424,28 @@ func TestAuditLogDetectsTamper(t *testing.T) {
 		}
 		prev = e.Hash
 	}
-	if te := raft.Verify(a.ents); te != nil {
-		t.Fatalf("clean log: %v", te)
+	if checked, bad, err := store.Verify(a.st, a.length()); err != nil || bad != nil || checked != 5 {
+		t.Fatalf("clean log: %d %v %v", checked, bad, err)
 	}
 	if _, _, err := a.apply(raft.NewEntry(prev, 1, 9, []byte("gap"))); err == nil {
 		t.Fatal("apply accepted a gap")
 	}
-	a.ents[2].Data = []byte("edited")
-	if te := raft.Verify(a.ents); te == nil || te.Index != 3 {
-		t.Fatalf("verify = %v, want tamper at 3", te)
+	forged := raft.NewEntry(raft.Hash{7}, 1, 6, []byte("forged"))
+	if _, _, err := a.apply(forged); err == nil {
+		t.Fatal("apply accepted an entry that does not chain from the last one")
+	}
+	// An entry the store already holds is checked, not appended again.
+	held, _ := a.st.Read(3, 1)
+	if o, _, err := a.apply(held[0]); err != nil || o != ingested {
+		t.Fatalf("re-delivering index 3: %v %v", o, err)
+	}
+	other := held[0]
+	other.Hash[0] ^= 1
+	if _, _, err := a.apply(other); err == nil {
+		t.Fatal("a different entry at a held index was accepted")
+	}
+	if a.length() != 5 {
+		t.Fatalf("length = %d", a.length())
 	}
 }
 

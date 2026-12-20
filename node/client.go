@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/store"
 )
 
 // Append proposes data with no client session and returns once the entry is
@@ -106,13 +107,20 @@ type Status struct {
 	// Duplicates counts applied entries that repeated a request already applied
 	// (or were superseded by a later one). They are in the log and in Length.
 	Duplicates uint64
+	// Snapshots counts log compactions this node has done, and Installed the
+	// snapshots it adopted from a leader. InstallErrors counts snapshot
+	// transfers that were refused or failed.
+	Snapshots     uint64
+	Installed     uint64
+	InstallErrors uint64
 }
 
 // Status reports the node's role, term, commit point and applied head. It
 // works on any node.
 func (n *Node) Status(ctx context.Context) (Status, error) {
 	return ask(ctx, n, func() (Status, error) {
-		return Status{Status: n.rn.Status(), Length: n.sm.length(), Head: n.sm.head(), Duplicates: n.sm.dups}, nil
+		return Status{Status: n.rn.Status(), Length: n.sm.length(), Head: n.sm.head(), Duplicates: n.sm.dups,
+			Snapshots: n.snapshots, Installed: n.installed, InstallErrors: n.installErrors}, nil
 	})
 }
 
@@ -122,18 +130,23 @@ type VerifyResult struct {
 	Tampered *raft.TamperError // nil when the whole chain verifies
 }
 
-// Verify re-hashes every applied entry on this node and reports the first
-// index that does not verify. It works on any node.
+// Verify re-hashes every applied entry on this node, reading them back from the
+// audit store, and reports the first index that does not verify. It works on
+// any node.
 //
-// The hashing runs on the caller's goroutine, not the node's: applied entries
-// are never modified in place, so a snapshot of the slice header is enough and
-// a long log cannot stall replication.
+// The reading and hashing run on the caller's goroutine, not the node's:
+// applied entries are never modified in place and the store is safe for
+// concurrent readers, so a long log cannot stall replication.
 func (n *Node) Verify(ctx context.Context) (VerifyResult, error) {
-	ents, err := ask(ctx, n, func() ([]raft.Entry, error) { return n.sm.ents, nil })
+	length, err := ask(ctx, n, func() (uint64, error) { return n.sm.length(), nil })
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	return VerifyResult{Checked: uint64(len(ents)), Tampered: raft.Verify(ents)}, nil
+	checked, bad, err := store.Verify(n.sm.st, length)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	return VerifyResult{Checked: checked, Tampered: bad}, nil
 }
 
 // MaxEntriesPerRead caps the entries one Entries call returns.
@@ -141,12 +154,12 @@ const MaxEntriesPerRead = 4096
 
 // Entries returns up to limit applied entries starting at index from (1-based;
 // 0 means 1), in index order, capped at MaxEntriesPerRead. It works on any node
-// and is how a checker compares replicas entry by entry. Like Verify it
-// snapshots the slice on the node's goroutine and copies on the caller's: applied
-// entries are never modified in place.
+// and is how a checker compares replicas entry by entry, and how a node that
+// needs a snapshot reads the entries it is missing. They are read from the audit
+// store, so the whole log is served however much of it the Raft log has
+// compacted. Like Verify it reads on the caller's goroutine.
 func (n *Node) Entries(ctx context.Context, from uint64, limit int) ([]raft.Entry, error) {
-	ents, err := ask(ctx, n, func() ([]raft.Entry, error) { return n.sm.ents, nil })
-	if err != nil {
+	if _, err := ask(ctx, n, func() (struct{}, error) { return struct{}{}, nil }); err != nil {
 		return nil, err
 	}
 	if from == 0 {
@@ -155,8 +168,5 @@ func (n *Node) Entries(ctx context.Context, from uint64, limit int) ([]raft.Entr
 	if limit <= 0 || limit > MaxEntriesPerRead {
 		limit = MaxEntriesPerRead
 	}
-	if from > uint64(len(ents)) {
-		return nil, nil
-	}
-	return append([]raft.Entry(nil), ents[from-1:min(uint64(len(ents)), from-1+uint64(limit))]...), nil
+	return n.sm.st.Read(from, limit)
 }
