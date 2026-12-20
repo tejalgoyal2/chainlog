@@ -15,6 +15,7 @@ const (
 	recEntry recType = iota + 1
 	recHardState
 	recTruncate
+	recSnapshot
 )
 
 const (
@@ -23,6 +24,7 @@ const (
 	maxPayload     = 1 << 28         // a length beyond this is never a real record
 	hardStateSize  = 16
 	truncateSize   = 8
+	snapshotFixed  = 8 + 8 + 32 // index, term, hash, then the meta
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -97,6 +99,26 @@ func decodeTruncate(p []byte) (uint64, error) {
 		return 0, fmt.Errorf("truncate record is %d bytes, want %d", len(p), truncateSize)
 	}
 	return binary.LittleEndian.Uint64(p), nil
+}
+
+func snapshotPayload(s raft.Snapshot) []byte {
+	p := make([]byte, snapshotFixed, snapshotFixed+len(s.Meta))
+	binary.LittleEndian.PutUint64(p[0:], s.Index)
+	binary.LittleEndian.PutUint64(p[8:], s.Term)
+	copy(p[16:48], s.Hash[:])
+	return append(p, s.Meta...)
+}
+
+func decodeSnapshot(p []byte) (raft.Snapshot, error) {
+	if len(p) < snapshotFixed {
+		return raft.Snapshot{}, fmt.Errorf("snapshot record is %d bytes, want at least %d", len(p), snapshotFixed)
+	}
+	s := raft.Snapshot{Index: binary.LittleEndian.Uint64(p[0:]), Term: binary.LittleEndian.Uint64(p[8:])}
+	copy(s.Hash[:], p[16:48])
+	if n := len(p) - snapshotFixed; n > 0 {
+		s.Meta = append([]byte(nil), p[snapshotFixed:]...)
+	}
+	return s, nil
 }
 
 var (

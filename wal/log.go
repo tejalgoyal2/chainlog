@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,7 +42,13 @@ type Log struct {
 	size int64    // bytes in the active segment, flushed or buffered
 	buf  []byte   // encoded records not yet written to f
 
-	last uint64 // index of the last entry in the stored log
+	last      uint64 // index of the last entry in the stored log
+	snapIndex uint64 // the log starts right after this index
+	hs        raft.HardState
+	// segs lists the segments before the active one, oldest first, with the
+	// highest entry index each holds. maxIdx is the same for the active one.
+	segs   []segInfo
+	maxIdx uint64
 
 	err error // first write or sync failure; the Log refuses to continue
 }
@@ -94,6 +101,11 @@ func (l *Log) lockDir() error {
 	return nil
 }
 
+type segInfo struct {
+	seq    uint64
+	maxIdx uint64
+}
+
 func segmentName(seq uint64) string { return fmt.Sprintf("%016d.wal", seq) }
 
 // listSegments returns the segment numbers in dir, ascending, and fails if one
@@ -141,9 +153,15 @@ func (l *Log) recover() (raft.Restored, error) {
 		if err != nil {
 			return raft.Restored{}, err
 		}
+		r.segMax = 0
 		good, err := r.segment(name, data, i == len(seqs)-1)
 		if err != nil {
 			return raft.Restored{}, err
+		}
+		if i < len(seqs)-1 {
+			l.segs = append(l.segs, segInfo{seq: seq, maxIdx: r.segMax})
+		} else {
+			l.maxIdx = r.segMax
 		}
 		lastSize = int64(good)
 		if good < len(data) {
@@ -152,7 +170,10 @@ func (l *Log) recover() (raft.Restored, error) {
 			tornPath = path
 		}
 	}
-	if terr := raft.Verify(r.ents); terr != nil {
+	if err := r.finish(); err != nil {
+		return raft.Restored{}, fmt.Errorf("wal: %s: %w", l.dir, err)
+	}
+	if terr := raft.VerifyFrom(r.snap.Hash, r.snap.Index+1, r.ents); terr != nil {
 		return raft.Restored{}, fmt.Errorf("wal: log in %s is tampered with: %w", l.dir, terr)
 	}
 	// Cut the tail only after the log has passed every check, so a failed
@@ -176,8 +197,8 @@ func (l *Log) recover() (raft.Restored, error) {
 		}
 		l.f, l.size = f, lastSize
 	}
-	l.last = uint64(len(r.ents))
-	return raft.Restored{HardState: r.hs, Entries: r.ents}, nil
+	l.last, l.snapIndex, l.hs = r.last(), r.snap.Index, r.hs
+	return raft.Restored{HardState: r.hs, Snapshot: r.snap, Entries: r.ents}, nil
 }
 
 // cutTail truncates path to size and makes the cut durable, so the next crash
@@ -234,8 +255,8 @@ func (l *Log) Save(hs *raft.HardState, ents []raft.Entry) error {
 		return errors.New("wal: log is closed")
 	}
 	if len(ents) > 0 {
-		if first := ents[0].Index; first < 1 || first > l.last+1 {
-			return fmt.Errorf("wal: entries start at index %d, but the log ends at %d", first, l.last)
+		if first := ents[0].Index; first <= l.snapIndex || first > l.last+1 {
+			return fmt.Errorf("wal: entries start at index %d, but the log holds %d to %d", first, l.snapIndex+1, l.last)
 		}
 		for i := 1; i < len(ents); i++ {
 			if ents[i].Index != ents[i-1].Index+1 {
@@ -256,11 +277,83 @@ func (l *Log) Save(hs *raft.HardState, ents []raft.Entry) error {
 		l.err = fmt.Errorf("wal: save failed, log is unusable until reopened: %w", err)
 		return l.err
 	}
+	if hs != nil {
+		l.hs = *hs
+	}
 	if len(ents) > 0 {
 		l.last = ents[len(ents)-1].Index
 	}
 	return nil
 }
+
+// SaveSnapshot records that the entries up to s.Index are held by the audit
+// store, durably, and that the log starts after them. It returns only once the
+// record is on stable storage, and then deletes the segments that hold nothing
+// above s.Index.
+//
+// s.Index is either inside the stored log (a compaction: the entries up to it
+// are dropped) or past its end or at an entry with another hash (a snapshot
+// installed from a leader: the whole log is replaced by an empty one that starts
+// after it). Records are never rewritten, so the segments are deleted oldest
+// first and never the active one; and the hard state is written again
+// first, because the segment that held it may be the one that goes.
+func (l *Log) SaveSnapshot(s raft.Snapshot) error {
+	if l.err != nil {
+		return l.err
+	}
+	if l.f == nil {
+		return errors.New("wal: log is closed")
+	}
+	if s.Index < l.snapIndex {
+		return fmt.Errorf("wal: snapshot at %d is below the one at %d", s.Index, l.snapIndex)
+	}
+	if err := l.writeSnapshot(s); err != nil {
+		l.err = fmt.Errorf("wal: save failed, log is unusable until reopened: %w", err)
+		return l.err
+	}
+	l.snapIndex = s.Index
+	if s.Index > l.last {
+		l.last = s.Index
+	}
+	return l.dropSegments(s.Index)
+}
+
+func (l *Log) writeSnapshot(s raft.Snapshot) error {
+	if err := l.emit(recSnapshot, snapshotPayload(s)); err != nil {
+		return err
+	}
+	if err := l.emit(recHardState, hardStatePayload(l.hs)); err != nil {
+		return err
+	}
+	if err := l.flush(); err != nil {
+		return err
+	}
+	return l.sync(l.f)
+}
+
+// dropSegments removes the oldest segments whose entries all lie at or below
+// index. The active segment stays, and so does any segment after one that must
+// stay, so what is left is a run of consecutive segments.
+func (l *Log) dropSegments(index uint64) error {
+	n := 0
+	for n < len(l.segs) && l.segs[n].maxIdx <= index {
+		if err := os.Remove(filepath.Join(l.dir, segmentName(l.segs[n].seq))); err != nil {
+			return err
+		}
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	l.segs = l.segs[n:]
+	if l.opts.noSync {
+		return nil
+	}
+	return syncDir(l.dir)
+}
+
+// Segments returns how many segment files the log holds.
+func (l *Log) Segments() int { return len(l.segs) + 1 }
 
 func (l *Log) write(hs *raft.HardState, ents []raft.Entry) error {
 	if hs != nil {
@@ -297,6 +390,9 @@ func (l *Log) emit(t recType, payload []byte) error {
 	}
 	l.buf = appendRecord(l.buf, t, payload)
 	l.size += n
+	if t == recEntry {
+		l.maxIdx = max(l.maxIdx, binary.LittleEndian.Uint64(payload))
+	}
 	return nil
 }
 
@@ -322,6 +418,8 @@ func (l *Log) rotate() error {
 	if err := l.f.Close(); err != nil {
 		return err
 	}
+	l.segs = append(l.segs, segInfo{seq: l.seq, maxIdx: l.maxIdx})
+	l.maxIdx = 0
 	l.seq++
 	return l.createSegment()
 }
