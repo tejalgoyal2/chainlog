@@ -1,0 +1,275 @@
+// Package node runs one raft.Node as a real process component.
+//
+// The raft core is a pure state machine; this package is the host that gives
+// it time, messages and a disk. A single goroutine, started by Run, owns the
+// raft.Node and the state machine, so neither needs a lock. Everything else
+// reaches that goroutine through channels: ticks from a real ticker, inbound
+// peer messages from Step, and client work from Append, Read, Status and
+// Verify, which run as closures inside the loop.
+//
+// After every batch of inputs the loop obeys the Ready contract in order:
+// save HardState and entries and wait for the disk, send messages, apply
+// committed entries, answer the clients waiting on them.
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"time"
+
+	"github.com/tejalgoyal2/chainlog/raft"
+)
+
+// Transport carries Raft messages to peers. Send must not block and may drop
+// the message: Raft recovers from loss by retransmitting, and a blocking Send
+// would stall the loop that owns the node.
+type Transport interface {
+	Send(m raft.Message)
+}
+
+// Config configures a Node.
+type Config struct {
+	ID    raft.ID
+	Peers []raft.ID // every member, including ID
+
+	// TickInterval is the wall-clock length of one raft tick. Election and
+	// heartbeat timeouts are counted in ticks.
+	TickInterval   time.Duration
+	ElectionTicks  int
+	HeartbeatTicks int
+
+	Storage   Storage
+	Restored  raft.Restored // state loaded from Storage at startup
+	Transport Transport
+	Logger    *slog.Logger // nil discards logs
+}
+
+// inboxSize bounds queued peer messages. When it is full Step blocks its
+// caller (a gRPC stream handler), which pushes back on that one peer's stream
+// and never on the raft loop.
+const inboxSize = 1024
+
+// maxBatch caps how many queued inputs one pass handles before it runs Ready,
+// so a flood of requests cannot starve persistence and replication.
+const maxBatch = 128
+
+// Node is the runtime around one raft.Node.
+type Node struct {
+	cfg Config
+	log *slog.Logger
+	rn  *raft.Node
+
+	inbox   chan raft.Message
+	queries chan func()
+	done    chan struct{} // closed when Run returns
+
+	// Owned by the Run goroutine.
+	sm      auditLog
+	waiters map[uint64]waiter // proposed index -> client waiting for it
+	state   raft.State
+	leader  raft.ID
+	term    uint64
+}
+
+// waiter is a client Append waiting for its entry to be applied.
+type waiter struct {
+	term uint64
+	res  chan<- appendResult
+}
+
+type appendResult struct {
+	entry raft.Entry
+	err   error
+}
+
+// New builds a node. It does not start it; call Run.
+func New(cfg Config) (*Node, error) {
+	if cfg.Storage == nil || cfg.Transport == nil {
+		return nil, errors.New("node: Storage and Transport are required")
+	}
+	if cfg.TickInterval <= 0 {
+		return nil, errors.New("node: TickInterval must be positive")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	rn, err := raft.New(raft.Config{
+		ID:            cfg.ID,
+		Peers:         cfg.Peers,
+		ElectionTick:  cfg.ElectionTicks,
+		HeartbeatTick: cfg.HeartbeatTicks,
+		// Election timeouts only need to differ between nodes. The loop
+		// goroutine is the sole user of this source, so it needs no lock.
+		Rand: rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)<<32)),
+	}, cfg.Restored)
+	if err != nil {
+		return nil, err
+	}
+	return &Node{
+		cfg:     cfg,
+		log:     cfg.Logger.With("node", uint64(cfg.ID)),
+		rn:      rn,
+		inbox:   make(chan raft.Message, inboxSize),
+		queries: make(chan func()),
+		done:    make(chan struct{}),
+		waiters: make(map[uint64]waiter),
+	}, nil
+}
+
+// Step hands an inbound peer message to the node. It returns when the message
+// is queued, the context ends, or the node has stopped.
+func (n *Node) Step(ctx context.Context, m raft.Message) error {
+	select {
+	case <-n.done:
+		return ErrStopped // checked first: a stopped node's inbox still has room
+	default:
+	}
+	select {
+	case n.inbox <- m:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.done:
+		return ErrStopped
+	}
+}
+
+// Done is closed once Run has returned.
+func (n *Node) Done() <-chan struct{} { return n.done }
+
+// Run drives the node until ctx is cancelled or the node hits a fatal error
+// (a failed Save, or an applied entry out of order). Cancellation returns nil.
+// It closes the Storage before returning.
+func (n *Node) Run(ctx context.Context) (err error) {
+	defer func() {
+		close(n.done)
+		if cerr := n.cfg.Storage.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	ticker := time.NewTicker(n.cfg.TickInterval)
+	defer ticker.Stop()
+
+	// A restarted node replays its committed log into the state machine, and
+	// a fresh one has nothing pending; either way, drain first.
+	if err := n.ready(); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			n.rn.Tick()
+		case m := <-n.inbox:
+			n.rn.Step(m)
+		case f := <-n.queries:
+			f()
+		}
+		n.drainInputs()
+		if err := n.ready(); err != nil {
+			n.log.Error("node stopping", "err", err)
+			return err
+		}
+	}
+}
+
+// drainInputs handles whatever is already queued, up to maxBatch, so one disk
+// write and one round of messages covers many client requests.
+func (n *Node) drainInputs() {
+	for i := 0; i < maxBatch; i++ {
+		select {
+		case m := <-n.inbox:
+			n.rn.Step(m)
+		case f := <-n.queries:
+			f()
+		default:
+			return
+		}
+	}
+}
+
+// ready runs the Ready contract until the node has nothing left to say.
+func (n *Node) ready() error {
+	for n.rn.HasReady() {
+		rd := n.rn.Ready()
+
+		// 1. Durable before anything leaves the node: a vote or an entry we
+		// acknowledge must survive a crash right after the send.
+		if rd.HardState != nil || len(rd.Entries) > 0 {
+			if err := n.cfg.Storage.Save(rd.HardState, rd.Entries); err != nil {
+				return fmt.Errorf("node: save: %w", err)
+			}
+		}
+		// 2. Send.
+		for _, m := range rd.Messages {
+			n.cfg.Transport.Send(m)
+		}
+		// 3 and 4. Apply, then answer the clients waiting on each entry.
+		for _, e := range rd.CommittedEntries {
+			if err := n.sm.apply(e); err != nil {
+				return err
+			}
+			n.resolve(e)
+		}
+	}
+	n.logRole()
+	return nil
+}
+
+// resolve answers the client waiting on e's index, if any. The entry at that
+// index being from another term means a new leader overwrote ours.
+func (n *Node) resolve(e raft.Entry) {
+	w, ok := n.waiters[e.Index]
+	if !ok {
+		return
+	}
+	delete(n.waiters, e.Index)
+	if e.Term != w.term {
+		w.res <- appendResult{err: ErrOverwritten}
+		return
+	}
+	w.res <- appendResult{entry: e}
+}
+
+// logRole logs term and leadership changes.
+func (n *Node) logRole() {
+	st := n.rn.Status()
+	if st.State == n.state && st.Leader == n.leader && st.Term == n.term {
+		return
+	}
+	n.state, n.leader, n.term = st.State, st.Leader, st.Term
+	n.log.Info("role", "state", st.State.String(), "term", st.Term, "leader", uint64(st.Leader))
+}
+
+// ask runs f inside the node's goroutine and returns its result.
+func ask[T any](ctx context.Context, n *Node, f func() (T, error)) (T, error) {
+	type reply struct {
+		v   T
+		err error
+	}
+	ch := make(chan reply, 1)
+	q := func() {
+		v, err := f()
+		ch <- reply{v, err}
+	}
+	var zero T
+	select {
+	case n.queries <- q:
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-n.done:
+		return zero, ErrStopped
+	}
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-n.done:
+		return zero, ErrStopped
+	}
+}

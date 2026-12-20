@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+package chainlog.v1;
+
+option go_package = "github.com/tejalgoyal2/chainlog/transport/pb;pb";
+
+// Raft carries peer-to-peer consensus traffic.
+//
+// Each node opens one client-streaming call to every other node and pushes its
+// outbound messages down it. Replies are not returned on the stream: they are
+// ordinary Messages that the receiving node sends back over its own stream to
+// the sender. A stream per peer keeps one HTTP/2 stream open instead of paying
+// call setup per message, preserves per-link ordering, and lets a slow or dead
+// peer be handled by one bounded queue. Unary batches would add a latency step
+// (collect, then send) that Raft's heartbeat-driven loop does not need.
+service Raft {
+  rpc Peer(stream Message) returns (PeerAck);
+}
+
+message PeerAck {}
+
+// Entry mirrors raft.Entry. Hashes are 32-byte SHA-256 digests.
+message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes data = 3;
+  bytes prev_hash = 4;
+  bytes hash = 5;
+}
+
+// MsgType mirrors raft.MsgType. Zero is unspecified, as proto3 requires.
+enum MsgType {
+  MSG_TYPE_UNSPECIFIED = 0;
+  MSG_VOTE = 1;
+  MSG_VOTE_RESP = 2;
+  MSG_APP = 3;
+  MSG_APP_RESP = 4;
+}
+
+// Message mirrors raft.Message field for field, in the same order.
+message Message {
+  MsgType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+
+  // MsgVote.
+  uint64 last_log_index = 5;
+  uint64 last_log_term = 6;
+
+  // MsgApp.
+  uint64 prev_log_index = 7;
+  uint64 prev_log_term = 8;
+  bytes prev_hash = 9;
+  repeated Entry entries = 10;
+  uint64 leader_commit = 11;
+
+  // MsgVoteResp.
+  bool granted = 12;
+
+  // MsgAppResp.
+  bool success = 13;
+  uint64 match_index = 14;
+  uint64 conflict_index = 15;
+  uint64 conflict_term = 16;
+  bool chain_fault = 17;
+
+  // Field 20 is held for `bytes context`, the request context raft.Message
+  // gains with ReadIndex. Reserving it now keeps the number from being used
+  // for anything else. When ReadIndex lands, replace the line below with
+  // `bytes context = 20;` and run make proto.
+  reserved 20;
+}
+
+// Client is the API a user of the log talks to. Any node answers Status and
+// Verify; Append and Read are served by the leader, and other nodes reply with
+// gRPC code FAILED_PRECONDITION so the caller moves on to the next node.
+service Client {
+  // Append adds one entry and returns once a quorum has stored it. ABORTED
+  // means a leader change replaced the entry, so the write did not happen.
+  rpc Append(AppendRequest) returns (AppendResponse);
+  // Read returns the length and head hash of the applied log.
+  rpc Read(ReadRequest) returns (ReadResponse);
+  // Status describes the node's role and progress.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Verify re-hashes the node's applied log and reports the first entry that
+  // fails, or none.
+  rpc Verify(VerifyRequest) returns (VerifyResponse);
+}
+
+message AppendRequest {
+  bytes data = 1;
+}
+
+message AppendResponse {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes hash = 3;
+}
+
+message ReadRequest {}
+
+message ReadResponse {
+  uint64 length = 1;
+  bytes head_hash = 2;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  uint64 id = 1;
+  uint64 term = 2;
+  string state = 3;
+  uint64 leader = 4;
+  uint64 commit = 5;
+  uint64 applied = 6;
+  uint64 last_index = 7;
+  uint64 chain_rejects = 8;
+  uint64 length = 9;
+  bytes head_hash = 10;
+}
+
+message VerifyRequest {}
+
+message VerifyResponse {
+  uint64 checked = 1;
+  // tampered is false when the whole chain verifies; first_bad_index is then 0.
+  bool tampered = 2;
+  uint64 first_bad_index = 3;
+  string reason = 4;
+}
