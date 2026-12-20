@@ -27,6 +27,20 @@ type Entry struct {
 	Hash     Hash
 }
 
+// Snapshot describes the committed prefix of the log, up to and including the
+// entry at Index, that a node no longer keeps in its Raft log. Term and Hash are
+// that entry's, which is what the entries after it chain from and are matched
+// against. Meta is opaque to the core: the host puts what its state machine
+// needs there (the session table) and gets it back on every node that installs
+// the snapshot. The entries themselves live in the host's store; the core never
+// sees them.
+type Snapshot struct {
+	Index uint64
+	Term  uint64
+	Hash  Hash
+	Meta  []byte
+}
+
 // IsNoop reports whether the entry carries no client command.
 func (e Entry) IsNoop() bool { return len(e.Data) == 0 }
 
@@ -41,7 +55,8 @@ type HardState struct {
 type MsgType uint8
 
 // Message types: the two RPCs of the paper, each with its response, and the
-// pre-vote request and response (dissertation section 9.6).
+// pre-vote request and response (dissertation section 9.6), and MsgSnap, which
+// tells a follower the log it needs has been compacted (section 7).
 const (
 	MsgVote MsgType = iota + 1
 	MsgVoteResp
@@ -49,6 +64,7 @@ const (
 	MsgAppResp
 	MsgPreVote
 	MsgPreVoteResp
+	MsgSnap
 )
 
 func (t MsgType) String() string {
@@ -65,6 +81,8 @@ func (t MsgType) String() string {
 		return "PreVote"
 	case MsgPreVoteResp:
 		return "PreVoteResp"
+	case MsgSnap:
+		return "Snap"
 	}
 	return "?"
 }
@@ -88,6 +106,13 @@ type Message struct {
 	PrevHash     Hash // hash of the entry at PrevLogIndex
 	Entries      []Entry
 	LeaderCommit uint64
+
+	// MsgSnap. The leader no longer holds the entries this follower needs, so
+	// it describes the compacted prefix instead. The host must have the entries
+	// up to Snap.Index in its store, and the chain from them verified, before it
+	// steps a MsgSnap into the core: the core checks only the log. Success or
+	// not, the answer is a MsgAppResp.
+	Snap Snapshot
 
 	// MsgVoteResp and MsgPreVoteResp. A granted pre-vote carries the term it
 	// was asked about; a refused one carries the refuser's own term.
@@ -141,9 +166,14 @@ type Ready struct {
 	// not confirm are never reported: after losing leadership the host must
 	// fail its outstanding reads itself (compare Status.Term and State).
 	ReadStates []ReadState
+	// Snapshot is non-nil when the node adopted a snapshot from the leader and
+	// threw its log away: the entries up to Snapshot.Index are in the store and
+	// the log starts right after. Persist it before Entries and before
+	// Messages; the Entries of the same Ready follow it.
+	Snapshot *Snapshot
 }
 
 // Empty reports whether the host has nothing to do.
 func (r Ready) Empty() bool {
-	return r.HardState == nil && len(r.Entries) == 0 && len(r.Messages) == 0 && len(r.CommittedEntries) == 0 && len(r.ReadStates) == 0
+	return r.HardState == nil && len(r.Entries) == 0 && len(r.Messages) == 0 && len(r.CommittedEntries) == 0 && len(r.ReadStates) == 0 && r.Snapshot == nil
 }

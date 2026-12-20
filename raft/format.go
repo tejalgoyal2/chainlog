@@ -36,6 +36,11 @@ func (m Message) String() string {
 		b = strconv.AppendInt(b, int64(len(m.Entries)), 10)
 		b = append(b, " commit="...)
 		b = strconv.AppendUint(b, m.LeaderCommit, 10)
+	case MsgSnap:
+		b = append(b, " snap="...)
+		b = strconv.AppendUint(b, m.Snap.Index, 10)
+		b = append(b, '/')
+		b = strconv.AppendUint(b, m.Snap.Term, 10)
 	case MsgAppResp:
 		b = append(b, " ok="...)
 		b = strconv.AppendBool(b, m.Success)

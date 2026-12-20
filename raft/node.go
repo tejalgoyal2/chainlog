@@ -10,6 +10,9 @@ import (
 var (
 	ErrNotLeader    = errors.New("raft: not the leader")
 	ErrEmptyCommand = errors.New("raft: empty command")
+	// ErrCompacted is returned by Compact when the log is already compacted to
+	// or past the requested index.
+	ErrCompacted = errors.New("raft: log is already compacted past that index")
 )
 
 // State is a node's role.
@@ -78,9 +81,18 @@ type Config struct {
 
 // Restored is the persisted state a node boots from. The zero value is a fresh
 // node.
+//
+// Snapshot says which entries the host no longer hands back: the log in Entries
+// starts at Snapshot.Index+1 and chains from Snapshot.Hash. The zero Snapshot
+// means the log starts at index 1. Applied is how far the host's store already
+// holds the committed log: the node starts with that index committed and
+// applied, and delivers only the entries after it. It cannot be lower than
+// Snapshot.Index and cannot pass the last entry. Zero means Snapshot.Index.
 type Restored struct {
 	HardState HardState
-	Entries   []Entry // log entries starting at index 1
+	Snapshot  Snapshot
+	Entries   []Entry
+	Applied   uint64
 }
 
 // Status is a read-only snapshot for the host and the invariant checkers.
@@ -92,6 +104,10 @@ type Status struct {
 	Commit    uint64
 	Applied   uint64
 	LastIndex uint64
+	// FirstIndex is the lowest index still in the log. Everything below it was
+	// compacted; SnapshotIndex is FirstIndex-1.
+	FirstIndex    uint64
+	SnapshotIndex uint64
 	// ChainRejects counts AppendEntries this node refused because the hash
 	// chain did not verify. It stays zero unless something is tampered with.
 	ChainRejects int
@@ -135,6 +151,11 @@ type Node struct {
 	// were proposed since the last Ready. See Propose.
 	appendDue bool
 
+	// snap describes the log below firstIndex. Its Index is the log's offset.
+	snap Snapshot
+	// adopted is the snapshot installed from a leader since the last Ready.
+	adopted *Snapshot
+
 	msgs         []Message
 	persisted    HardState
 	chainRejects int
@@ -166,8 +187,13 @@ func New(cfg Config, r Restored) (*Node, error) {
 	if self < 0 {
 		return nil, fmt.Errorf("raft: peers %v do not include own id %d", peers, cfg.ID)
 	}
-	if tamper := Verify(r.Entries); tamper != nil {
+	snap := r.Snapshot
+	if tamper := VerifyFrom(snap.Hash, snap.Index+1, r.Entries); tamper != nil {
 		return nil, tamper
+	}
+	last := snap.Index + uint64(len(r.Entries))
+	if r.Applied != 0 && (r.Applied < snap.Index || r.Applied > last) {
+		return nil, fmt.Errorf("raft: applied index %d is outside the log %d..%d", r.Applied, snap.Index, last)
 	}
 	n := &Node{
 		cfg:       cfg,
@@ -176,8 +202,13 @@ func New(cfg Config, r Restored) (*Node, error) {
 		self:      self,
 		term:      r.HardState.Term,
 		votedFor:  r.HardState.VotedFor,
-		log:       newLog(r.Entries),
+		log:       newLog(snap, r.Entries),
+		snap:      snap,
 		persisted: r.HardState,
+	}
+	n.commit, n.applied = snap.Index, snap.Index
+	if r.Applied != 0 {
+		n.commit, n.applied = r.Applied, r.Applied
 	}
 	n.becomeFollower(n.term, 0)
 	return n, nil
@@ -188,6 +219,7 @@ func (n *Node) Status() Status {
 	return Status{
 		ID: n.id, Term: n.term, State: n.state, Leader: n.leader,
 		Commit: n.commit, Applied: n.applied, LastIndex: n.log.lastIndex(),
+		FirstIndex: n.log.firstIndex(), SnapshotIndex: n.log.offset,
 		ChainRejects: n.chainRejects,
 	}
 }
@@ -246,6 +278,25 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	n.maybeCommit()
 	n.appendDue = true
 	return e.Index, e.Term, nil
+}
+
+// Compact drops the log up to and including index, which the host must already
+// hold durably in its store: the node will never hand those entries out again,
+// and a follower that needs them is sent the snapshot instead. meta is what the
+// host's state machine needs to continue from index, and travels with the
+// snapshot. index cannot pass the applied index, because only entries the host
+// has applied are in its store. It returns ErrCompacted when the log already
+// starts past index.
+func (n *Node) Compact(index uint64, meta []byte) error {
+	if index <= n.log.offset {
+		return ErrCompacted
+	}
+	if index > n.applied {
+		return fmt.Errorf("raft: cannot compact to %d, only %d is applied", index, n.applied)
+	}
+	n.log.compact(index)
+	n.snap = Snapshot{Index: index, Term: n.log.ents[0].Term, Hash: n.log.ents[0].Hash, Meta: append([]byte(nil), meta...)}
+	return nil
 }
 
 // readReq is a read waiting for its leadership check. index is the commit index
@@ -400,7 +451,7 @@ func (n *Node) Step(m Message) {
 		}
 		// A newer term always wins: adopt it and fall back to follower.
 		lead := ID(0)
-		if m.Type == MsgApp {
+		if m.Type == MsgApp || m.Type == MsgSnap {
 			lead = m.From
 		}
 		n.becomeFollower(m.Term, lead)
@@ -410,7 +461,7 @@ func (n *Node) Step(m Message) {
 		switch m.Type {
 		case MsgVote:
 			n.send(Message{Type: MsgVoteResp, To: m.From, Term: n.term})
-		case MsgApp:
+		case MsgApp, MsgSnap:
 			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.term})
 		}
 		return
@@ -422,6 +473,8 @@ func (n *Node) Step(m Message) {
 		n.handleVoteResp(m)
 	case MsgApp:
 		n.handleApp(m)
+	case MsgSnap:
+		n.handleSnap(m)
 	case MsgAppResp:
 		n.handleAppResp(m)
 	}
@@ -429,7 +482,7 @@ func (n *Node) Step(m Message) {
 
 // HasReady reports whether Ready would return anything.
 func (n *Node) HasReady() bool {
-	return len(n.msgs) > 0 || n.appendDue || len(n.readStates) > 0 || n.log.unstable != 0 || n.commit > n.applied || n.hardState() != n.persisted
+	return len(n.msgs) > 0 || n.appendDue || len(n.readStates) > 0 || n.log.unstable != 0 || n.adopted != nil || n.commit > n.applied || n.hardState() != n.persisted
 }
 
 // Ready drains the node's pending output. See the Ready type for the contract.
@@ -442,6 +495,7 @@ func (n *Node) Ready() Ready {
 		rd.HardState = &hs
 		n.persisted = hs
 	}
+	rd.Snapshot, n.adopted = n.adopted, nil
 	rd.Entries = n.log.takeUnstable()
 	rd.Messages, n.msgs = n.msgs, nil
 	rd.ReadStates, n.readStates = n.readStates, nil
@@ -669,6 +723,26 @@ func (n *Node) handleApp(m Message) {
 	resp := Message{Type: MsgAppResp, To: m.From, Term: n.term, ReadRound: m.ReadRound}
 	last := n.log.lastIndex()
 
+	if m.PrevLogIndex < n.log.offset {
+		// The leader is behind on how far this node has compacted. The entries
+		// up to offset are committed here, so they are the leader's too; skip
+		// them and match from the sentinel.
+		skip := n.log.offset - m.PrevLogIndex
+		if uint64(len(m.Entries)) < skip {
+			resp.Success, resp.MatchIndex = true, m.PrevLogIndex+uint64(len(m.Entries))
+			n.send(resp)
+			return
+		}
+		at := m.Entries[skip-1]
+		if at.Index != n.log.offset || at.Term != n.log.ents[0].Term || at.Hash != n.log.ents[0].Hash {
+			n.chainRejects++
+			resp.ChainFault = true
+			n.send(resp)
+			return
+		}
+		m.PrevLogIndex, m.PrevLogTerm, m.PrevHash = n.log.offset, at.Term, at.Hash
+		m.Entries = m.Entries[skip:]
+	}
 	if m.PrevLogIndex > last {
 		resp.ConflictIndex = last + 1
 		n.send(resp)
@@ -710,6 +784,58 @@ func (n *Node) handleApp(m Message) {
 	}
 	resp.Success = true
 	resp.MatchIndex = lastNew
+	n.send(resp)
+}
+
+// handleSnap answers a leader that could not send entries because it compacted
+// them. The host stepped it in only after its store holds the entries up to
+// m.Snap.Index with the chain verified (see Message.Snap), so every case here is
+// about the log:
+//
+//   - the snapshot is not ahead of what is committed here: nothing to install,
+//     and the answer says how far this node is, so the leader resumes after it;
+//   - the log already holds the snapshot's last entry: it is committed on the
+//     leader, so the commit index moves there and the log is kept (section 7);
+//   - otherwise the log is thrown away and starts after the snapshot, and the
+//     snapshot goes out in Ready for the host to persist.
+//
+// An entry that has the snapshot's index and term but another hash is refused
+// like any other chain fault. A node never overwrites what it has applied.
+func (n *Node) handleSnap(m Message) {
+	switch n.state {
+	case Candidate, PreCandidate:
+		n.becomeFollower(m.Term, m.From)
+	case Leader:
+		return
+	}
+	n.leader = m.From
+	n.electionElapsed = 0
+
+	resp := Message{Type: MsgAppResp, To: m.From, Term: n.term, ReadRound: m.ReadRound}
+	s := m.Snap
+	if s.Index <= n.commit {
+		resp.Success, resp.MatchIndex = true, n.commit
+		n.send(resp)
+		return
+	}
+	if t, ok := n.log.term(s.Index); ok && t == s.Term {
+		if n.log.hash(s.Index) != s.Hash {
+			n.chainRejects++
+			resp.ChainFault = true
+			n.send(resp)
+			return
+		}
+		n.commit = s.Index
+		resp.Success, resp.MatchIndex = true, s.Index
+		n.send(resp)
+		return
+	}
+	n.log.reset(s)
+	n.snap = Snapshot{Index: s.Index, Term: s.Term, Hash: s.Hash, Meta: append([]byte(nil), s.Meta...)}
+	n.commit, n.applied = s.Index, s.Index
+	adopted := n.snap
+	n.adopted = &adopted
+	resp.Success, resp.MatchIndex = true, s.Index
 	n.send(resp)
 }
 
@@ -788,12 +914,19 @@ func (n *Node) broadcastAppend() {
 
 func (n *Node) sendAppend(p int) {
 	prev := n.next[p] - 1
-	prevTerm, _ := n.log.term(prev)
-	hi := minU64(n.log.lastIndex()+1, n.next[p]+uint64(n.cfg.MaxEntriesPerMsg))
 	var round uint64
 	if n.round != nil {
 		round = n.round.seq
 	}
+	if prev < n.log.offset {
+		// The entry before the one this peer needs was compacted away: send the
+		// snapshot. The host moves the entries; the answer carries the index
+		// the peer reached.
+		n.send(Message{Type: MsgSnap, To: n.peers[p], Term: n.term, ReadRound: round, Snap: n.snap})
+		return
+	}
+	prevTerm, _ := n.log.term(prev)
+	hi := minU64(n.log.lastIndex()+1, n.next[p]+uint64(n.cfg.MaxEntriesPerMsg))
 	n.send(Message{
 		Type: MsgApp, To: n.peers[p], Term: n.term, ReadRound: round,
 		PrevLogIndex: prev, PrevLogTerm: prevTerm, PrevHash: n.log.hash(prev),
