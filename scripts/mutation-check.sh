@@ -1,0 +1,60 @@
+#!/bin/sh
+# Shows that the simulator can actually catch bugs: for each mutant (a known
+# Raft mistake patched into a throwaway copy of the repo) the seed sweep must
+# be caught by the table tests, the seed sweep, or both. A mutant neither suite
+# catches means the checkers or the fault model are too weak, and the script
+# exits non-zero.
+#
+#   scripts/mutation-check.sh [seeds]       # default 300 seeds per cluster size
+set -u
+SEEDS=${1:-300}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+survived=0
+
+# mutant NAME FILE PERL_SUBSTITUTION
+mutant() {
+  name=$1; file=$2; expr=$3
+  rm -rf "$TMP/repo" && mkdir "$TMP/repo"
+  (cd "$ROOT" && tar --exclude=.git -cf - .) | (cd "$TMP/repo" && tar xf -)
+  before=$(cksum <"$TMP/repo/$file")
+  perl -0pi -e "$expr" "$TMP/repo/$file"
+  if [ "$before" = "$(cksum <"$TMP/repo/$file")" ]; then
+    echo "SKIP  $name: patch did not apply"; survived=1; return
+  fi
+  if ! (cd "$TMP/repo" && go build ./... 2>/dev/null); then
+    echo "SKIP  $name: mutant does not compile"; survived=1; return
+  fi
+  unit=$(cd "$TMP/repo" && go test ./raft 2>&1)
+  if echo "$unit" | grep -q '^ok'; then u="survived"; else u="caught"; fi
+  sweep=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" 2>&1)
+  if echo "$sweep" | grep -q '^ok'; then
+    w="survived"
+  else
+    w="caught: $(echo "$sweep" | grep -m1 -E 'seed [0-9]+ \(|panic:' | sed 's/^ *[^ ]* //' | cut -c1-110)"
+  fi
+  echo "$name"
+  echo "    table tests: $u"
+  echo "    seed sweep:  $w"
+  if [ "$u" = survived ] && [ "${w%%:*}" = survived ]; then survived=1; fi
+}
+
+mutant "commit entries from older terms (Figure 8)" raft/node.go \
+  's/if t, _ := n\.log\.term\(q\); t != n\.term \{\n\t\treturn\n\t\}//'
+mutant "follower commits LeaderCommit, not min(LeaderCommit, last new entry)" raft/node.go \
+  's/minU64\(m\.LeaderCommit, lastNew\)/m.LeaderCommit/'
+mutant "grant votes without the log up-to-date check" raft/node.go \
+  's/grant := canVote && upToDate/_ = upToDate\n\tgrant := canVote/'
+mutant "votedFor is not persisted" raft/node.go \
+  's/return HardState\{Term: n\.term, VotedFor: n\.votedFor\}/return HardState{Term: n.term}/'
+mutant "leader counts a majority as one less than a quorum" raft/node.go \
+  's/func \(n \*Node\) quorum\(\) int \{ return len\(n\.peers\)\/2 \+ 1 \}/func (n *Node) quorum() int { return len(n.peers) \/ 2 }/'
+mutant "follower truncates on every AppendEntries, even for entries it already has" raft/node.go \
+  's/if off >= 0 \{/if true {\n\t\tif off < 0 {\n\t\t\toff = 0\n\t\t}\n\t\tif len(m.Entries) == 0 {\n\t\t\tgoto done\n\t\t}/; s/(\tlastNew := m\.PrevLogIndex)/done:\n$1/'
+mutant "no-op not appended by new leader" raft/node.go \
+  's/\te := n\.log\.appendNew\(n\.term, nil\)\n\tn\.match\[n\.self\] = e\.Index\n\tn\.next\[n\.self\] = e\.Index \+ 1\n/\tn.match[n.self] = n.log.lastIndex()\n/'
+mutant "stale AppendEntries rejections move nextIndex forward" raft/node.go \
+  's/\tif next >= n\.next\[p\] \{\n\t\treturn \/\/ stale or duplicate rejection: we already moved past it\n\t\}//'
+
+exit $survived

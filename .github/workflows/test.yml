@@ -1,0 +1,38 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -d . && exit 1)
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
+      - name: unit tests with the race detector
+        run: go test -race ./...
+
+      - name: deterministic seed sweep (2000 seeds x 3 and 5 nodes)
+        run: go test ./sim -run TestSeeds -seeds=2000 -v
+
+      - name: mutation check (the sweep must catch planted bugs)
+        run: scripts/mutation-check.sh 500
