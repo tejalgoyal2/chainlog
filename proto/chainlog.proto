@@ -86,6 +86,9 @@ service Client {
   // Verify re-hashes the node's applied log and reports the first entry that
   // fails, or none.
   rpc Verify(VerifyRequest) returns (VerifyResponse);
+  // Entries returns applied entries in index order, starting at from_index.
+  // Any node answers. It is how a checker compares the logs of all nodes.
+  rpc Entries(EntriesRequest) returns (EntriesResponse);
 }
 
 // AppendRequest carries one entry. client_id and seq make a retry safe: a
@@ -142,4 +145,15 @@ message VerifyResponse {
   bool tampered = 2;
   uint64 first_bad_index = 3;
   string reason = 4;
+}
+
+message EntriesRequest {
+  // First index to return; 0 means 1. Indexes start at 1.
+  uint64 from_index = 1;
+  // At most this many entries; 0 or more than the server's cap means the cap.
+  uint32 limit = 2;
+}
+
+message EntriesResponse {
+  repeated Entry entries = 1;
 }

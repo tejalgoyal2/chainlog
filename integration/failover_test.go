@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/tejalgoyal2/chainlog/node"
 	"github.com/tejalgoyal2/chainlog/transport"
 	"github.com/tejalgoyal2/chainlog/transport/pb"
 )
@@ -220,4 +221,64 @@ func TestRetriedAppendDoesNotDuplicate(t *testing.T) {
 		}
 	}
 	c.verifyAll(ctx, t)
+}
+
+// TestEntriesMatchAcrossNodes checks the Entries call a checker relies on: every
+// node returns the same entries, paging works, and each entry carries the
+// client id and sequence number it was appended with.
+func TestEntriesMatchAcrossNodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := newCluster(t, 3)
+
+	var last uint64
+	for seq := uint64(1); seq <= 10; seq++ {
+		r, err := c.appendReq(ctx, &pb.AppendRequest{Data: []byte("e"), ClientId: 5, Seq: seq})
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = r.Index
+	}
+	if err := c.converge(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	var want []*pb.Entry
+	for i, m := range c.members {
+		var got []*pb.Entry
+		for from := uint64(1); ; {
+			r, err := m.client.Entries(ctx, &pb.EntriesRequest{FromIndex: from, Limit: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Entries) == 0 {
+				break
+			}
+			got = append(got, r.Entries...)
+			from = r.Entries[len(r.Entries)-1].Index + 1
+		}
+		if uint64(len(got)) != last {
+			t.Fatalf("node %d returned %d entries, want %d", m.id, len(got), last)
+		}
+		if i == 0 {
+			want = got
+			continue
+		}
+		for j := range got {
+			if got[j].Index != want[j].Index || !bytes.Equal(got[j].Hash, want[j].Hash) {
+				t.Fatalf("node %d differs from node 1 at entry %d", m.id, j+1)
+			}
+		}
+	}
+	seen := 0
+	for _, e := range want {
+		if client, seq, data, ok := node.DecodePayload(e.Data); ok && client == 5 {
+			seen++
+			if seq != uint64(seen) || string(data) != "e" {
+				t.Fatalf("entry %d decodes to seq %d data %q", e.Index, seq, data)
+			}
+		}
+	}
+	if seen != 10 {
+		t.Fatalf("found %d client entries, want 10", seen)
+	}
 }

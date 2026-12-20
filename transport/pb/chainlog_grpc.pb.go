@@ -134,10 +134,11 @@ var Raft_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Client_Append_FullMethodName = "/chainlog.v1.Client/Append"
-	Client_Read_FullMethodName   = "/chainlog.v1.Client/Read"
-	Client_Status_FullMethodName = "/chainlog.v1.Client/Status"
-	Client_Verify_FullMethodName = "/chainlog.v1.Client/Verify"
+	Client_Append_FullMethodName  = "/chainlog.v1.Client/Append"
+	Client_Read_FullMethodName    = "/chainlog.v1.Client/Read"
+	Client_Status_FullMethodName  = "/chainlog.v1.Client/Status"
+	Client_Verify_FullMethodName  = "/chainlog.v1.Client/Verify"
+	Client_Entries_FullMethodName = "/chainlog.v1.Client/Entries"
 )
 
 // ClientClient is the client API for Client service.
@@ -159,6 +160,9 @@ type ClientClient interface {
 	// Verify re-hashes the node's applied log and reports the first entry that
 	// fails, or none.
 	Verify(ctx context.Context, in *VerifyRequest, opts ...grpc.CallOption) (*VerifyResponse, error)
+	// Entries returns applied entries in index order, starting at from_index.
+	// Any node answers. It is how a checker compares the logs of all nodes.
+	Entries(ctx context.Context, in *EntriesRequest, opts ...grpc.CallOption) (*EntriesResponse, error)
 }
 
 type clientClient struct {
@@ -209,6 +213,16 @@ func (c *clientClient) Verify(ctx context.Context, in *VerifyRequest, opts ...gr
 	return out, nil
 }
 
+func (c *clientClient) Entries(ctx context.Context, in *EntriesRequest, opts ...grpc.CallOption) (*EntriesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EntriesResponse)
+	err := c.cc.Invoke(ctx, Client_Entries_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ClientServer is the server API for Client service.
 // All implementations must embed UnimplementedClientServer
 // for forward compatibility.
@@ -228,6 +242,9 @@ type ClientServer interface {
 	// Verify re-hashes the node's applied log and reports the first entry that
 	// fails, or none.
 	Verify(context.Context, *VerifyRequest) (*VerifyResponse, error)
+	// Entries returns applied entries in index order, starting at from_index.
+	// Any node answers. It is how a checker compares the logs of all nodes.
+	Entries(context.Context, *EntriesRequest) (*EntriesResponse, error)
 	mustEmbedUnimplementedClientServer()
 }
 
@@ -249,6 +266,9 @@ func (UnimplementedClientServer) Status(context.Context, *StatusRequest) (*Statu
 }
 func (UnimplementedClientServer) Verify(context.Context, *VerifyRequest) (*VerifyResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Verify not implemented")
+}
+func (UnimplementedClientServer) Entries(context.Context, *EntriesRequest) (*EntriesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Entries not implemented")
 }
 func (UnimplementedClientServer) mustEmbedUnimplementedClientServer() {}
 func (UnimplementedClientServer) testEmbeddedByValue()                {}
@@ -343,6 +363,24 @@ func _Client_Verify_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Client_Entries_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EntriesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ClientServer).Entries(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Client_Entries_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ClientServer).Entries(ctx, req.(*EntriesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Client_ServiceDesc is the grpc.ServiceDesc for Client service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -365,6 +403,10 @@ var Client_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Verify",
 			Handler:    _Client_Verify_Handler,
+		},
+		{
+			MethodName: "Entries",
+			Handler:    _Client_Entries_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -32,3 +32,10 @@ func decodePayload(p []byte) (clientID, seq uint64, data []byte, ok bool) {
 	}
 	return binary.BigEndian.Uint64(p[1:]), binary.BigEndian.Uint64(p[9:]), p[headerLen:], true
 }
+
+// DecodePayload splits the data of an applied entry into the client id,
+// sequence number and the caller's bytes. ok is false for entries that are not
+// client entries, such as Raft's no-ops.
+func DecodePayload(p []byte) (clientID, seq uint64, data []byte, ok bool) {
+	return decodePayload(p)
+}

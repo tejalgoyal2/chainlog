@@ -135,3 +135,28 @@ func (n *Node) Verify(ctx context.Context) (VerifyResult, error) {
 	}
 	return VerifyResult{Checked: uint64(len(ents)), Tampered: raft.Verify(ents)}, nil
 }
+
+// MaxEntriesPerRead caps the entries one Entries call returns.
+const MaxEntriesPerRead = 4096
+
+// Entries returns up to limit applied entries starting at index from (1-based;
+// 0 means 1), in index order, capped at MaxEntriesPerRead. It works on any node
+// and is how a checker compares replicas entry by entry. Like Verify it
+// snapshots the slice on the node's goroutine and copies on the caller's: applied
+// entries are never modified in place.
+func (n *Node) Entries(ctx context.Context, from uint64, limit int) ([]raft.Entry, error) {
+	ents, err := ask(ctx, n, func() ([]raft.Entry, error) { return n.sm.ents, nil })
+	if err != nil {
+		return nil, err
+	}
+	if from == 0 {
+		from = 1
+	}
+	if limit <= 0 || limit > MaxEntriesPerRead {
+		limit = MaxEntriesPerRead
+	}
+	if from > uint64(len(ents)) {
+		return nil, nil
+	}
+	return append([]raft.Entry(nil), ents[from-1:min(uint64(len(ents)), from-1+uint64(limit))]...), nil
+}

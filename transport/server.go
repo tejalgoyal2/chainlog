@@ -120,6 +120,18 @@ func (s *clientServer) Verify(ctx context.Context, _ *pb.VerifyRequest) (*pb.Ver
 	return resp, nil
 }
 
+func (s *clientServer) Entries(ctx context.Context, req *pb.EntriesRequest) (*pb.EntriesResponse, error) {
+	ents, err := s.n.Entries(ctx, req.GetFromIndex(), int(req.GetLimit()))
+	if err != nil {
+		return nil, toStatus(ctx, err)
+	}
+	out := &pb.EntriesResponse{Entries: make([]*pb.Entry, len(ents))}
+	for i, e := range ents {
+		out.Entries[i] = &pb.Entry{Index: e.Index, Term: e.Term, Data: e.Data, PrevHash: e.PrevHash[:], Hash: e.Hash[:]}
+	}
+	return out, nil
+}
+
 // LeaderHeader is the trailing metadata key on a not-leader error. Its value
 // is the leader's node id in decimal, when this node knows it.
 const LeaderHeader = "chainlog-leader"

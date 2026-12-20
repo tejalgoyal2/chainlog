@@ -869,6 +869,104 @@ func (x *VerifyResponse) GetReason() string {
 	return ""
 }
 
+type EntriesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// First index to return; 0 means 1. Indexes start at 1.
+	FromIndex uint64 `protobuf:"varint,1,opt,name=from_index,json=fromIndex,proto3" json:"from_index,omitempty"`
+	// At most this many entries; 0 or more than the server's cap means the cap.
+	Limit         uint32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EntriesRequest) Reset() {
+	*x = EntriesRequest{}
+	mi := &file_chainlog_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EntriesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EntriesRequest) ProtoMessage() {}
+
+func (x *EntriesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chainlog_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EntriesRequest.ProtoReflect.Descriptor instead.
+func (*EntriesRequest) Descriptor() ([]byte, []int) {
+	return file_chainlog_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *EntriesRequest) GetFromIndex() uint64 {
+	if x != nil {
+		return x.FromIndex
+	}
+	return 0
+}
+
+func (x *EntriesRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type EntriesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Entries       []*Entry               `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EntriesResponse) Reset() {
+	*x = EntriesResponse{}
+	mi := &file_chainlog_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EntriesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EntriesResponse) ProtoMessage() {}
+
+func (x *EntriesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_chainlog_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EntriesResponse.ProtoReflect.Descriptor instead.
+func (*EntriesResponse) Descriptor() ([]byte, []int) {
+	return file_chainlog_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *EntriesResponse) GetEntries() []*Entry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
 var File_chainlog_proto protoreflect.FileDescriptor
 
 const file_chainlog_proto_rawDesc = "" +
@@ -939,7 +1037,13 @@ const file_chainlog_proto_rawDesc = "" +
 	"\achecked\x18\x01 \x01(\x04R\achecked\x12\x1a\n" +
 	"\btampered\x18\x02 \x01(\bR\btampered\x12&\n" +
 	"\x0ffirst_bad_index\x18\x03 \x01(\x04R\rfirstBadIndex\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason*c\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"E\n" +
+	"\x0eEntriesRequest\x12\x1d\n" +
+	"\n" +
+	"from_index\x18\x01 \x01(\x04R\tfromIndex\x12\x14\n" +
+	"\x05limit\x18\x02 \x01(\rR\x05limit\"?\n" +
+	"\x0fEntriesResponse\x12,\n" +
+	"\aentries\x18\x01 \x03(\v2\x12.chainlog.v1.EntryR\aentries*c\n" +
 	"\aMsgType\x12\x18\n" +
 	"\x14MSG_TYPE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bMSG_VOTE\x10\x01\x12\x11\n" +
@@ -947,12 +1051,13 @@ const file_chainlog_proto_rawDesc = "" +
 	"\aMSG_APP\x10\x03\x12\x10\n" +
 	"\fMSG_APP_RESP\x10\x042<\n" +
 	"\x04Raft\x124\n" +
-	"\x04Peer\x12\x14.chainlog.v1.Message\x1a\x14.chainlog.v1.PeerAck(\x012\x8e\x02\n" +
+	"\x04Peer\x12\x14.chainlog.v1.Message\x1a\x14.chainlog.v1.PeerAck(\x012\xd4\x02\n" +
 	"\x06Client\x12A\n" +
 	"\x06Append\x12\x1a.chainlog.v1.AppendRequest\x1a\x1b.chainlog.v1.AppendResponse\x12;\n" +
 	"\x04Read\x12\x18.chainlog.v1.ReadRequest\x1a\x19.chainlog.v1.ReadResponse\x12A\n" +
 	"\x06Status\x12\x1a.chainlog.v1.StatusRequest\x1a\x1b.chainlog.v1.StatusResponse\x12A\n" +
-	"\x06Verify\x12\x1a.chainlog.v1.VerifyRequest\x1a\x1b.chainlog.v1.VerifyResponseB1Z/github.com/tejalgoyal2/chainlog/transport/pb;pbb\x06proto3"
+	"\x06Verify\x12\x1a.chainlog.v1.VerifyRequest\x1a\x1b.chainlog.v1.VerifyResponse\x12D\n" +
+	"\aEntries\x12\x1b.chainlog.v1.EntriesRequest\x1a\x1c.chainlog.v1.EntriesResponseB1Z/github.com/tejalgoyal2/chainlog/transport/pb;pbb\x06proto3"
 
 var (
 	file_chainlog_proto_rawDescOnce sync.Once
@@ -967,39 +1072,44 @@ func file_chainlog_proto_rawDescGZIP() []byte {
 }
 
 var file_chainlog_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chainlog_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_chainlog_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_chainlog_proto_goTypes = []any{
-	(MsgType)(0),           // 0: chainlog.v1.MsgType
-	(*PeerAck)(nil),        // 1: chainlog.v1.PeerAck
-	(*Entry)(nil),          // 2: chainlog.v1.Entry
-	(*Message)(nil),        // 3: chainlog.v1.Message
-	(*AppendRequest)(nil),  // 4: chainlog.v1.AppendRequest
-	(*AppendResponse)(nil), // 5: chainlog.v1.AppendResponse
-	(*ReadRequest)(nil),    // 6: chainlog.v1.ReadRequest
-	(*ReadResponse)(nil),   // 7: chainlog.v1.ReadResponse
-	(*StatusRequest)(nil),  // 8: chainlog.v1.StatusRequest
-	(*StatusResponse)(nil), // 9: chainlog.v1.StatusResponse
-	(*VerifyRequest)(nil),  // 10: chainlog.v1.VerifyRequest
-	(*VerifyResponse)(nil), // 11: chainlog.v1.VerifyResponse
+	(MsgType)(0),            // 0: chainlog.v1.MsgType
+	(*PeerAck)(nil),         // 1: chainlog.v1.PeerAck
+	(*Entry)(nil),           // 2: chainlog.v1.Entry
+	(*Message)(nil),         // 3: chainlog.v1.Message
+	(*AppendRequest)(nil),   // 4: chainlog.v1.AppendRequest
+	(*AppendResponse)(nil),  // 5: chainlog.v1.AppendResponse
+	(*ReadRequest)(nil),     // 6: chainlog.v1.ReadRequest
+	(*ReadResponse)(nil),    // 7: chainlog.v1.ReadResponse
+	(*StatusRequest)(nil),   // 8: chainlog.v1.StatusRequest
+	(*StatusResponse)(nil),  // 9: chainlog.v1.StatusResponse
+	(*VerifyRequest)(nil),   // 10: chainlog.v1.VerifyRequest
+	(*VerifyResponse)(nil),  // 11: chainlog.v1.VerifyResponse
+	(*EntriesRequest)(nil),  // 12: chainlog.v1.EntriesRequest
+	(*EntriesResponse)(nil), // 13: chainlog.v1.EntriesResponse
 }
 var file_chainlog_proto_depIdxs = []int32{
 	0,  // 0: chainlog.v1.Message.type:type_name -> chainlog.v1.MsgType
 	2,  // 1: chainlog.v1.Message.entries:type_name -> chainlog.v1.Entry
-	3,  // 2: chainlog.v1.Raft.Peer:input_type -> chainlog.v1.Message
-	4,  // 3: chainlog.v1.Client.Append:input_type -> chainlog.v1.AppendRequest
-	6,  // 4: chainlog.v1.Client.Read:input_type -> chainlog.v1.ReadRequest
-	8,  // 5: chainlog.v1.Client.Status:input_type -> chainlog.v1.StatusRequest
-	10, // 6: chainlog.v1.Client.Verify:input_type -> chainlog.v1.VerifyRequest
-	1,  // 7: chainlog.v1.Raft.Peer:output_type -> chainlog.v1.PeerAck
-	5,  // 8: chainlog.v1.Client.Append:output_type -> chainlog.v1.AppendResponse
-	7,  // 9: chainlog.v1.Client.Read:output_type -> chainlog.v1.ReadResponse
-	9,  // 10: chainlog.v1.Client.Status:output_type -> chainlog.v1.StatusResponse
-	11, // 11: chainlog.v1.Client.Verify:output_type -> chainlog.v1.VerifyResponse
-	7,  // [7:12] is the sub-list for method output_type
-	2,  // [2:7] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	2,  // 2: chainlog.v1.EntriesResponse.entries:type_name -> chainlog.v1.Entry
+	3,  // 3: chainlog.v1.Raft.Peer:input_type -> chainlog.v1.Message
+	4,  // 4: chainlog.v1.Client.Append:input_type -> chainlog.v1.AppendRequest
+	6,  // 5: chainlog.v1.Client.Read:input_type -> chainlog.v1.ReadRequest
+	8,  // 6: chainlog.v1.Client.Status:input_type -> chainlog.v1.StatusRequest
+	10, // 7: chainlog.v1.Client.Verify:input_type -> chainlog.v1.VerifyRequest
+	12, // 8: chainlog.v1.Client.Entries:input_type -> chainlog.v1.EntriesRequest
+	1,  // 9: chainlog.v1.Raft.Peer:output_type -> chainlog.v1.PeerAck
+	5,  // 10: chainlog.v1.Client.Append:output_type -> chainlog.v1.AppendResponse
+	7,  // 11: chainlog.v1.Client.Read:output_type -> chainlog.v1.ReadResponse
+	9,  // 12: chainlog.v1.Client.Status:output_type -> chainlog.v1.StatusResponse
+	11, // 13: chainlog.v1.Client.Verify:output_type -> chainlog.v1.VerifyResponse
+	13, // 14: chainlog.v1.Client.Entries:output_type -> chainlog.v1.EntriesResponse
+	9,  // [9:15] is the sub-list for method output_type
+	3,  // [3:9] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_chainlog_proto_init() }
@@ -1013,7 +1123,7 @@ func file_chainlog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chainlog_proto_rawDesc), len(file_chainlog_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
