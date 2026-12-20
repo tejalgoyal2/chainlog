@@ -1,0 +1,122 @@
+// Command chainlogd runs one chainlog node.
+//
+//	chainlogd --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 \
+//	          --client-addr 127.0.0.1:8001
+//
+// --peers lists every member, this node included, with the address peers use
+// to reach it. This node listens on its own entry.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tejalgoyal2/chainlog/internal/daemon"
+	"github.com/tejalgoyal2/chainlog/node"
+	"github.com/tejalgoyal2/chainlog/raft"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "chainlogd:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		id            = flag.Uint64("id", 0, "this node's id (nonzero)")
+		peersFlag     = flag.String("peers", "", "all members as id=host:port,... including this node")
+		clientAddr    = flag.String("client-addr", "", "address to serve the client API on")
+		dataDir       = flag.String("data-dir", "", "directory for durable state (empty: memory only)")
+		tick          = flag.Duration("tick", 10*time.Millisecond, "length of one raft tick")
+		electionTicks = flag.Int("election-ticks", 30, "ticks without a leader before a follower campaigns (timeout is randomised up to twice this)")
+		heartbeat     = flag.Int("heartbeat-ticks", 3, "ticks between leader heartbeats")
+		debug         = flag.Bool("debug", false, "log at debug level")
+	)
+	flag.Parse()
+
+	peers, err := parsePeers(*peersFlag)
+	if err != nil {
+		return err
+	}
+	self, ok := peers[raft.ID(*id)]
+	if *id == 0 || !ok {
+		return fmt.Errorf("--id %d must be nonzero and appear in --peers", *id)
+	}
+	if *clientAddr == "" {
+		return fmt.Errorf("--client-addr is required")
+	}
+
+	level := slog.LevelInfo
+	if *debug {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	store, restored, err := openStorage(*dataDir, log)
+	if err != nil {
+		return err
+	}
+	peerLis, err := net.Listen("tcp", self)
+	if err != nil {
+		return err
+	}
+	clientLis, err := net.Listen("tcp", *clientAddr)
+	if err != nil {
+		peerLis.Close()
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Info("starting", "id", *id, "peer_addr", self, "client_addr", *clientAddr, "members", len(peers))
+	return daemon.Run(ctx, daemon.Config{
+		ID: raft.ID(*id), Peers: peers,
+		PeerListener: peerLis, ClientListener: clientLis,
+		Storage: store, Restored: restored,
+		TickInterval: *tick, ElectionTicks: *electionTicks, HeartbeatTicks: *heartbeat,
+		Logger: log,
+	})
+}
+
+// openStorage is the one place that picks the storage backend.
+//
+// TODO(wal): when package wal is merged, a non-empty dir becomes
+// `l, restored, err := wal.Open(dir)` and returns l as the node.Storage. Until
+// then every run starts from an empty log and nothing survives a restart.
+func openStorage(dir string, log *slog.Logger) (node.Storage, raft.Restored, error) {
+	if dir != "" {
+		log.Warn("--data-dir is ignored until the wal package is merged; state is memory only", "dir", dir)
+	}
+	return &node.MemStorage{}, raft.Restored{}, nil
+}
+
+// parsePeers parses "1=host:port,2=host:port".
+func parsePeers(s string) (map[raft.ID]string, error) {
+	if s == "" {
+		return nil, fmt.Errorf("--peers is required")
+	}
+	out := make(map[raft.ID]string)
+	for _, kv := range strings.Split(s, ",") {
+		k, addr, ok := strings.Cut(kv, "=")
+		id, err := strconv.ParseUint(k, 10, 64)
+		if !ok || err != nil || id == 0 || addr == "" {
+			return nil, fmt.Errorf("bad --peers entry %q, want id=host:port", kv)
+		}
+		if _, dup := out[raft.ID(id)]; dup {
+			return nil, fmt.Errorf("duplicate id %d in --peers", id)
+		}
+		out[raft.ID(id)] = addr
+	}
+	return out, nil
+}
