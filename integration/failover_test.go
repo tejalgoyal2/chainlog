@@ -8,6 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	"github.com/tejalgoyal2/chainlog/transport"
 	"github.com/tejalgoyal2/chainlog/transport/pb"
 )
 
@@ -115,6 +121,45 @@ func TestRestartFromDisk(t *testing.T) {
 		}
 		if !reflect.DeepEqual(ents[:want], before[0][:want]) {
 			t.Fatalf("node %d: the log changed across the restart", i+1)
+		}
+	}
+}
+
+// TestReadOverGRPC checks the client-visible read path: the leader answers
+// linearizably, and a follower refuses and names the leader in a trailer.
+func TestReadOverGRPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := newCluster(t, 3)
+	var last *pb.AppendResponse
+	for i := 0; i < 10; i++ {
+		var err error
+		if last, err = c.append(ctx, []byte(fmt.Sprintf("event-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lead, err := c.leaderMember(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := lead.client.Read(ctx, &pb.ReadRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Length < last.Index {
+		t.Fatalf("read length %d is behind the last acknowledged index %d", r.Length, last.Index)
+	}
+	for _, m := range c.members {
+		if m == lead {
+			continue
+		}
+		var trailer metadata.MD
+		_, err := m.client.Read(ctx, &pb.ReadRequest{}, grpc.Trailer(&trailer))
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("follower %d read: %v, want FailedPrecondition", m.id, err)
+		}
+		if got := trailer.Get(transport.LeaderHeader); len(got) != 1 || got[0] != fmt.Sprint(uint64(lead.id)) {
+			t.Fatalf("follower %d leader hint = %v, want %d", m.id, got, lead.id)
 		}
 	}
 }

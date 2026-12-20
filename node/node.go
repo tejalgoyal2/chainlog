@@ -68,7 +68,9 @@ type Node struct {
 
 	// Owned by the Run goroutine.
 	sm      auditLog
-	waiters map[uint64]waiter // proposed index -> client waiting for it
+	waiters map[uint64]waiter       // proposed index -> client waiting for it
+	reads   map[string]*pendingRead // ReadIndex context -> client Read waiting
+	readSeq uint64
 	state   raft.State
 	leader  raft.ID
 	term    uint64
@@ -116,6 +118,7 @@ func New(cfg Config) (*Node, error) {
 		queries: make(chan func()),
 		done:    make(chan struct{}),
 		waiters: make(map[uint64]waiter),
+		reads:   make(map[string]*pendingRead),
 	}, nil
 }
 
@@ -215,7 +218,12 @@ func (n *Node) ready() error {
 			}
 			n.resolve(e)
 		}
+		// 5. Reads whose leadership check passed wait for the apply above, then
+		// answer. Anything still waiting from a leadership that has ended fails.
+		n.releaseReads(rd.ReadStates)
 	}
+	n.serveReads()
+	n.failReads()
 	n.logRole()
 	return nil
 }

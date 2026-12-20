@@ -407,3 +407,97 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 	t.Fatalf("timed out waiting for: %s", what)
 }
+
+// A read sees every write acknowledged before it, on the leader, and a
+// follower names the leader.
+func TestReadSeesAcknowledgedWrites(t *testing.T) {
+	c := newCluster(t, 3)
+	lead := c.leader()
+	ctx, cancel := ctxTimeout()
+	defer cancel()
+	for i := 0; i < 20; i++ {
+		e, err := c.nodes[lead].n.Append(ctx, []byte(fmt.Sprintf("event-%d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := c.nodes[lead].n.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Length < e.Index || (r.Length == e.Index && r.Head != e.Hash) {
+			t.Fatalf("read after append %d: length %d head %x, appended hash %x", e.Index, r.Length, r.Head, e.Hash)
+		}
+	}
+	for _, id := range c.ids {
+		if id == lead {
+			continue
+		}
+		_, err := c.nodes[id].n.Read(ctx)
+		var nl *NotLeaderError
+		if !errors.As(err, &nl) || !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("read on follower %d: %v, want a NotLeaderError", id, err)
+		}
+		waitFor(t, "follower learns the leader", func() bool {
+			_, err := c.nodes[id].n.Read(ctx)
+			return errors.As(err, &nl) && nl.Leader == lead
+		})
+	}
+}
+
+// A leader cut off from its quorum must not answer a read, and when it learns
+// it was deposed it must fail the read at once instead of leaving it to time
+// out. The raft core drops such reads silently; failReads is the host's rule.
+func TestReadFailsWhenLeaderIsDeposed(t *testing.T) {
+	c := newCluster(t, 3)
+	old := c.leader()
+	ctx, cancel := ctxTimeout()
+	defer cancel()
+	if _, err := c.nodes[old].n.Append(ctx, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+
+	c.net.block(old, true)
+	type outcome struct {
+		err error
+		at  time.Time
+	}
+	res := make(chan outcome, 1)
+	go func() {
+		_, err := c.nodes[old].n.Read(ctx)
+		res <- outcome{err, time.Now()}
+	}()
+	select {
+	case o := <-res:
+		t.Fatalf("a cut-off leader answered a read: %v", o.err)
+	case <-time.After(200 * time.Millisecond): // many election timeouts
+	}
+	waitFor(t, "a new leader among the others", func() bool {
+		for _, id := range c.ids {
+			if id == old {
+				continue
+			}
+			if st, err := c.nodes[id].n.Status(ctx); err == nil && st.State == raft.Leader {
+				return true
+			}
+		}
+		return false
+	})
+	// The old leader still believes it leads, so its read is still waiting.
+	if st, err := c.nodes[old].n.Status(ctx); err != nil || st.State != raft.Leader {
+		t.Fatalf("old leader state = %v, %v; the test needs it to still think it leads", st.State, err)
+	}
+	unblocked := time.Now()
+	c.net.block(old, false)
+
+	select {
+	case o := <-res:
+		if !errors.Is(o.err, ErrNotLeader) {
+			t.Fatalf("read on the deposed leader returned %v, want ErrNotLeader", o.err)
+		}
+		if d := o.at.Sub(unblocked); d > time.Second {
+			t.Fatalf("read failed %v after the partition healed, want it failed as soon as the leader stepped down", d)
+		}
+	case <-time.After(wait):
+		t.Fatal("the deposed leader never failed its read")
+	}
+}

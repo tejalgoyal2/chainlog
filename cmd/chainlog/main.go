@@ -1,12 +1,13 @@
 // Command chainlog is the client for a chainlog cluster.
 //
-//	chainlog --nodes 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 append "hello"
+//	chainlog --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003 append "hello"
 //	chainlog --nodes ... read
 //	chainlog --nodes ... status
 //	chainlog --nodes ... verify
 //
-// append and read are served only by the leader, so the client tries each node
-// until one accepts. status and verify print one line per node.
+// append and read are served only by the leader, so the client tries nodes
+// until one accepts, and follows the leader id a follower reports when --nodes
+// gives ids. status and verify print one line per node.
 package main
 
 import (
@@ -16,14 +17,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/tejalgoyal2/chainlog/transport"
 	"github.com/tejalgoyal2/chainlog/transport/pb"
 )
 
@@ -35,7 +40,7 @@ func main() {
 }
 
 func run() error {
-	nodes := flag.String("nodes", "127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003", "client addresses of the nodes")
+	nodes := flag.String("nodes", "1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003", "client addresses of the nodes, as host:port or id=host:port")
 	timeout := flag.Duration("timeout", 5*time.Second, "per-node request timeout")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: chainlog [--nodes a,b,c] [--timeout d] append <text> | read | status | verify")
@@ -46,15 +51,22 @@ func run() error {
 		flag.Usage()
 		return errors.New("missing command")
 	}
-	addrs := strings.Split(*nodes, ",")
+	targets, err := parseNodes(*nodes)
+	if err != nil {
+		return err
+	}
+	addrs := make([]string, len(targets))
+	for i, t := range targets {
+		addrs[i] = t.addr
+	}
 
 	switch cmd := flag.Arg(0); cmd {
 	case "append":
 		if flag.NArg() != 2 {
 			return errors.New("usage: append <text>")
 		}
-		return onLeader(addrs, *timeout, func(ctx context.Context, c pb.ClientClient) error {
-			r, err := c.Append(ctx, &pb.AppendRequest{Data: []byte(flag.Arg(1))})
+		return onLeader(targets, *timeout, func(ctx context.Context, c pb.ClientClient, trailer *metadata.MD) error {
+			r, err := c.Append(ctx, &pb.AppendRequest{Data: []byte(flag.Arg(1))}, grpc.Trailer(trailer))
 			if err != nil {
 				return err
 			}
@@ -62,8 +74,8 @@ func run() error {
 			return nil
 		})
 	case "read":
-		return onLeader(addrs, *timeout, func(ctx context.Context, c pb.ClientClient) error {
-			r, err := c.Read(ctx, &pb.ReadRequest{})
+		return onLeader(targets, *timeout, func(ctx context.Context, c pb.ClientClient, trailer *metadata.MD) error {
+			r, err := c.Read(ctx, &pb.ReadRequest{}, grpc.Trailer(trailer))
 			if err != nil {
 				return err
 			}
@@ -112,20 +124,31 @@ func dial(addr string) (*grpc.ClientConn, pb.ClientClient, error) {
 	return conn, pb.NewClientClient(conn), nil
 }
 
-// onLeader runs f against each node in turn until one is the leader and the
-// call succeeds. A node that is down, or not the leader, is skipped. Any other
-// error (a write lost to a leader change, a timeout) is returned as is: the
-// caller decides whether retrying is safe.
-func onLeader(addrs []string, timeout time.Duration, f func(context.Context, pb.ClientClient) error) error {
+// onLeader runs f against nodes until one is the leader and the call succeeds.
+// A node that is down, or not the leader, is skipped; when a follower names the
+// leader and the leader's id is known from --nodes, the next call goes straight
+// there. Any other error (a write lost to a leader change, a timeout) is
+// returned as is: the caller decides whether retrying is safe.
+func onLeader(nodes []target, timeout time.Duration, f func(context.Context, pb.ClientClient, *metadata.MD) error) error {
 	var errs []error
-	for _, addr := range addrs {
+	tried := make([]bool, len(nodes))
+	hint := -1
+	for range nodes {
+		i := hint
+		if i < 0 || tried[i] {
+			i = slices.Index(tried, false)
+		}
+		hint = -1
+		tried[i] = true
+		addr := nodes[i].addr
 		conn, c, err := dial(addr)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
 			continue
 		}
+		var trailer metadata.MD
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err = f(ctx, c)
+		err = f(ctx, c, &trailer)
 		cancel()
 		conn.Close()
 		switch status.Code(err) {
@@ -133,11 +156,51 @@ func onLeader(addrs []string, timeout time.Duration, f func(context.Context, pb.
 			return nil
 		case codes.FailedPrecondition, codes.Unavailable:
 			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+			hint = leaderHint(nodes, trailer)
 		default:
 			return fmt.Errorf("%s: %w", addr, err)
 		}
 	}
 	return fmt.Errorf("no leader answered: %w", errors.Join(errs...))
+}
+
+// leaderHint returns the index in nodes of the leader a follower named in its
+// trailer, or -1 when it named none or that id is not in nodes.
+func leaderHint(nodes []target, trailer metadata.MD) int {
+	v := trailer.Get(transport.LeaderHeader)
+	if len(v) == 0 {
+		return -1
+	}
+	id, err := strconv.ParseUint(v[0], 10, 64)
+	if err != nil || id == 0 {
+		return -1
+	}
+	return slices.IndexFunc(nodes, func(t target) bool { return t.id == id })
+}
+
+// target is one node of --nodes. id is zero when the flag gave only an address.
+type target struct {
+	id   uint64
+	addr string
+}
+
+// parseNodes parses "host:port,host:port" or "1=host:port,2=host:port". Giving
+// ids lets the client follow a not-leader hint straight to the leader.
+func parseNodes(s string) ([]target, error) {
+	var out []target
+	for _, kv := range strings.Split(s, ",") {
+		k, addr, ok := strings.Cut(kv, "=")
+		if !ok {
+			out = append(out, target{addr: kv})
+			continue
+		}
+		id, err := strconv.ParseUint(k, 10, 64)
+		if err != nil || id == 0 || addr == "" {
+			return nil, fmt.Errorf("bad --nodes entry %q, want host:port or id=host:port", kv)
+		}
+		out = append(out, target{id: id, addr: addr})
+	}
+	return out, nil
 }
 
 // eachNode prints one line per node and fails if any node could not answer.

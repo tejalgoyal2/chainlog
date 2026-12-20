@@ -214,6 +214,10 @@ type Message struct {
 	ConflictIndex uint64 `protobuf:"varint,15,opt,name=conflict_index,json=conflictIndex,proto3" json:"conflict_index,omitempty"`
 	ConflictTerm  uint64 `protobuf:"varint,16,opt,name=conflict_term,json=conflictTerm,proto3" json:"conflict_term,omitempty"`
 	ChainFault    bool   `protobuf:"varint,17,opt,name=chain_fault,json=chainFault,proto3" json:"chain_fault,omitempty"`
+	// Set on MsgApp and echoed on MsgAppResp while the leader is confirming its
+	// leadership for ReadIndex. It is a round number, not request bytes: the
+	// leader batches many reads into one round.
+	ReadRound     uint64 `protobuf:"varint,20,opt,name=read_round,json=readRound,proto3" json:"read_round,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -365,6 +369,13 @@ func (x *Message) GetChainFault() bool {
 		return x.ChainFault
 	}
 	return false
+}
+
+func (x *Message) GetReadRound() uint64 {
+	if x != nil {
+		return x.ReadRound
+	}
+	return 0
 }
 
 type AppendRequest struct {
@@ -827,7 +838,7 @@ const file_chainlog_proto_rawDesc = "" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\x12\x1b\n" +
 	"\tprev_hash\x18\x04 \x01(\fR\bprevHash\x12\x12\n" +
-	"\x04hash\x18\x05 \x01(\fR\x04hash\"\xb7\x04\n" +
+	"\x04hash\x18\x05 \x01(\fR\x04hash\"\xd0\x04\n" +
 	"\aMessage\x12(\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x14.chainlog.v1.MsgTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -848,7 +859,9 @@ const file_chainlog_proto_rawDesc = "" +
 	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex\x12#\n" +
 	"\rconflict_term\x18\x10 \x01(\x04R\fconflictTerm\x12\x1f\n" +
 	"\vchain_fault\x18\x11 \x01(\bR\n" +
-	"chainFaultJ\x04\b\x14\x10\x15\"#\n" +
+	"chainFault\x12\x1d\n" +
+	"\n" +
+	"read_round\x18\x14 \x01(\x04R\treadRound\"#\n" +
 	"\rAppendRequest\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\"N\n" +
 	"\x0eAppendResponse\x12\x14\n" +

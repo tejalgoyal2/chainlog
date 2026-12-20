@@ -43,6 +43,7 @@ func toPB(m raft.Message) *pb.Message {
 		ConflictIndex: m.ConflictIndex,
 		ConflictTerm:  m.ConflictTerm,
 		ChainFault:    m.ChainFault,
+		ReadRound:     m.ReadRound,
 	}
 	if len(m.Entries) > 0 {
 		out.Entries = make([]*pb.Entry, len(m.Entries))
@@ -80,6 +81,7 @@ func fromPB(m *pb.Message) (raft.Message, error) {
 		ConflictIndex: m.GetConflictIndex(),
 		ConflictTerm:  m.GetConflictTerm(),
 		ChainFault:    m.GetChainFault(),
+		ReadRound:     m.GetReadRound(),
 	}
 	var err error
 	if out.PrevHash, err = toHash(m.GetPrevHash()); err != nil {

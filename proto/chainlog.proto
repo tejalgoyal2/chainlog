@@ -65,11 +65,10 @@ message Message {
   uint64 conflict_term = 16;
   bool chain_fault = 17;
 
-  // Field 20 is held for `bytes context`, the request context raft.Message
-  // gains with ReadIndex. Reserving it now keeps the number from being used
-  // for anything else. When ReadIndex lands, replace the line below with
-  // `bytes context = 20;` and run make proto.
-  reserved 20;
+  // Set on MsgApp and echoed on MsgAppResp while the leader is confirming its
+  // leadership for ReadIndex. It is a round number, not request bytes: the
+  // leader batches many reads into one round.
+  uint64 read_round = 20;
 }
 
 // Client is the API a user of the log talks to. Any node answers Status and

@@ -3,14 +3,15 @@ package transport
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/tejalgoyal2/chainlog/node"
@@ -59,7 +60,7 @@ func (s *peerServer) Peer(stream pb.Raft_PeerServer) error {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
 		if err := s.n.Step(stream.Context(), m); err != nil {
-			return toStatus(s.n, stream.Context(), err)
+			return toStatus(stream.Context(), err)
 		}
 	}
 }
@@ -75,7 +76,7 @@ func (s *clientServer) Append(ctx context.Context, req *pb.AppendRequest) (*pb.A
 	}
 	e, err := s.n.Append(ctx, req.GetData())
 	if err != nil {
-		return nil, toStatus(s.n, ctx, err)
+		return nil, toStatus(ctx, err)
 	}
 	return &pb.AppendResponse{Index: e.Index, Term: e.Term, Hash: e.Hash[:]}, nil
 }
@@ -83,7 +84,7 @@ func (s *clientServer) Append(ctx context.Context, req *pb.AppendRequest) (*pb.A
 func (s *clientServer) Read(ctx context.Context, _ *pb.ReadRequest) (*pb.ReadResponse, error) {
 	r, err := s.n.Read(ctx)
 	if err != nil {
-		return nil, toStatus(s.n, ctx, err)
+		return nil, toStatus(ctx, err)
 	}
 	return &pb.ReadResponse{Length: r.Length, HeadHash: r.Head[:]}, nil
 }
@@ -91,7 +92,7 @@ func (s *clientServer) Read(ctx context.Context, _ *pb.ReadRequest) (*pb.ReadRes
 func (s *clientServer) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
 	st, err := s.n.Status(ctx)
 	if err != nil {
-		return nil, toStatus(s.n, ctx, err)
+		return nil, toStatus(ctx, err)
 	}
 	return &pb.StatusResponse{
 		Id: uint64(st.ID), Term: st.Term, State: st.State.String(), Leader: uint64(st.Leader),
@@ -103,7 +104,7 @@ func (s *clientServer) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.Sta
 func (s *clientServer) Verify(ctx context.Context, _ *pb.VerifyRequest) (*pb.VerifyResponse, error) {
 	v, err := s.n.Verify(ctx)
 	if err != nil {
-		return nil, toStatus(s.n, ctx, err)
+		return nil, toStatus(ctx, err)
 	}
 	resp := &pb.VerifyResponse{Checked: v.Checked}
 	if v.Tampered != nil {
@@ -112,19 +113,25 @@ func (s *clientServer) Verify(ctx context.Context, _ *pb.VerifyRequest) (*pb.Ver
 	return resp, nil
 }
 
+// LeaderHeader is the trailing metadata key on a not-leader error. Its value
+// is the leader's node id in decimal, when this node knows it.
+const LeaderHeader = "chainlog-leader"
+
 // toStatus maps node errors to gRPC codes the client can act on: a node that
-// is not the leader is FAILED_PRECONDITION (try another), an overwritten write
-// is ABORTED (retry; it did not happen), a stopped node is UNAVAILABLE.
-func toStatus(n *node.Node, ctx context.Context, err error) error {
+// is not the leader is FAILED_PRECONDITION (try another, using the leader id in
+// the LeaderHeader trailer when there is one), an overwritten write is ABORTED
+// (retry; it did not happen), a stopped node is UNAVAILABLE.
+func toStatus(ctx context.Context, err error) error {
+	var nl *node.NotLeaderError
 	switch {
-	case errors.Is(err, node.ErrNotLeader):
-		msg := "not the leader"
-		// Best effort: name the leader we know of, to save the client a round.
-		hint, serr := n.Status(ctx)
-		if serr == nil && hint.Leader != 0 {
-			msg = fmt.Sprintf("not the leader; leader is node %d", hint.Leader)
+	case errors.As(err, &nl):
+		if nl.Leader != 0 {
+			// Best effort: SetTrailer fails only when ctx is not a server call.
+			_ = grpc.SetTrailer(ctx, metadata.Pairs(LeaderHeader, strconv.FormatUint(uint64(nl.Leader), 10)))
 		}
-		return status.Error(codes.FailedPrecondition, msg)
+		return status.Error(codes.FailedPrecondition, nl.Error())
+	case errors.Is(err, node.ErrNotLeader):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, node.ErrOverwritten):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, node.ErrStopped):
@@ -134,5 +141,3 @@ func toStatus(n *node.Node, ctx context.Context, err error) error {
 	}
 	return status.Error(codes.Internal, err.Error())
 }
-
-var _ node.Transport = (*Peers)(nil)

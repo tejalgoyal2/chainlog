@@ -19,7 +19,7 @@ func (n *Node) Append(ctx context.Context, data []byte) (raft.Entry, error) {
 		idx, term, err := n.rn.Propose(data)
 		if err != nil {
 			if err == raft.ErrNotLeader {
-				return nil, ErrNotLeader
+				return nil, n.notLeader()
 			}
 			return nil, err
 		}
@@ -46,24 +46,27 @@ type ReadResult struct {
 	Head   raft.Hash
 }
 
-// Read returns the length and head hash of the applied log.
+// Read returns the length and head hash of the applied log, linearizably: the
+// result includes every write that was acknowledged before Read was called.
 //
-// TODO(readindex): this serves from whatever the node believes is the leader,
-// so a deposed leader on the wrong side of a partition can return a stale
-// head. When raft.Node.ReadIndex lands, replace the body of serveRead: submit
-// ReadIndex with a unique context inside the closure, park the request in a
-// map keyed by that context (as Append parks waiters by index), and answer it
-// from ready() once Ready.ReadStates carries its index and the state machine
-// has applied at least that far. Nothing outside serveRead changes.
+// It uses raft's ReadIndex. The leader confirms with a quorum that it is still
+// leader, then the node waits until it has applied through the commit index it
+// recorded, and answers from its own state. No log entry is written. A node
+// that is not the leader returns ErrNotLeader, as does a leader that is
+// deposed while the read waits: see failReads.
 func (n *Node) Read(ctx context.Context) (ReadResult, error) {
-	return ask(ctx, n, n.serveRead)
-}
-
-func (n *Node) serveRead() (ReadResult, error) {
-	if n.rn.Status().State != raft.Leader {
-		return ReadResult{}, ErrNotLeader
+	res, err := ask(ctx, n, func() (<-chan readResult, error) { return n.startRead(ctx) })
+	if err != nil {
+		return ReadResult{}, err
 	}
-	return ReadResult{Length: n.sm.length(), Head: n.sm.head()}, nil
+	select {
+	case r := <-res:
+		return r.ReadResult, r.err
+	case <-ctx.Done():
+		return ReadResult{}, ctx.Err()
+	case <-n.done:
+		return ReadResult{}, ErrStopped
+	}
 }
 
 // Status is a snapshot of the node and its state machine.
