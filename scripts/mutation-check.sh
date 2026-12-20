@@ -1,7 +1,9 @@
 #!/bin/sh
-# Shows that the simulator can actually catch bugs: for each mutant (a known
-# Raft mistake patched into a throwaway copy of the repo) the seed sweep must
-# be caught by the table tests, the seed sweep, or both. A mutant neither suite
+# Shows that the simulator can actually catch bugs: each mutant (a known
+# Raft mistake patched into a throwaway copy of the repo) must be caught by the
+# table tests, the seed sweep, or both. The sweep is run twice: once with only
+# the continuous invariants (-lin-every=0) and once with Porcupine checking the
+# client history as well, to show what each layer adds. A mutant no suite
 # catches means the checkers or the fault model are too weak, and the script
 # exits non-zero.
 #
@@ -12,6 +14,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 survived=0
+
+# verdict OUTPUT: "survived", or "caught: <first failing seed>"
+verdict() {
+  if echo "$1" | grep -q '^ok'; then
+    echo survived
+  else
+    echo "caught: $(echo "$1" | grep -m1 -E 'seed [0-9]+ \(|panic:' | sed 's/^ *[^ ]* //' | cut -c1-100)"
+  fi
+}
 
 # mutant NAME FILE PERL_SUBSTITUTION
 mutant() {
@@ -28,16 +39,13 @@ mutant() {
   fi
   unit=$(cd "$TMP/repo" && go test ./raft 2>&1)
   if echo "$unit" | grep -q '^ok'; then u="survived"; else u="caught"; fi
-  sweep=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" 2>&1)
-  if echo "$sweep" | grep -q '^ok'; then
-    w="survived"
-  else
-    w="caught: $(echo "$sweep" | grep -m1 -E 'seed [0-9]+ \(|panic:' | sed 's/^ *[^ ]* //' | cut -c1-110)"
-  fi
+  inv=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" -lin-every=0 2>&1)
+  lin=$(cd "$TMP/repo" && go test ./sim -run TestSeeds -seeds="$SEEDS" 2>&1)
   echo "$name"
-  echo "    table tests: $u"
-  echo "    seed sweep:  $w"
-  if [ "$u" = survived ] && [ "${w%%:*}" = survived ]; then survived=1; fi
+  echo "    table tests:           $u"
+  echo "    sweep, invariants:     $(verdict "$inv")"
+  echo "    sweep, + Porcupine:    $(verdict "$lin")"
+  if [ "$u" = survived ] && [ "$(verdict "$lin")" = survived ]; then survived=1; fi
 }
 
 mutant "commit entries from older terms (Figure 8)" raft/node.go \
@@ -54,6 +62,8 @@ mutant "follower truncates on every AppendEntries, even for entries it already h
   's/if off >= 0 \{/if true {\n\t\tif off < 0 {\n\t\t\toff = 0\n\t\t}\n\t\tif len(m.Entries) == 0 {\n\t\t\tgoto done\n\t\t}/; s/(\tlastNew := m\.PrevLogIndex)/done:\n$1/'
 mutant "no-op not appended by new leader" raft/node.go \
   's/\te := n\.log\.appendNew\(n\.term, nil\)\n\tn\.match\[n\.self\] = e\.Index\n\tn\.next\[n\.self\] = e\.Index \+ 1\n/\tn.match[n.self] = n.log.lastIndex()\n/'
+mutant "leader serves reads without the quorum confirmation" raft/node.go \
+  's/if n\.quorum\(\) == 1 \{\n\t\tn\.finishRound\(\)/if true {\n\t\tn.finishRound()/'
 mutant "stale AppendEntries rejections move nextIndex forward" raft/node.go \
   's/\tif next >= n\.next\[p\] \{\n\t\treturn \/\/ stale or duplicate rejection: we already moved past it\n\t\}//'
 

@@ -14,13 +14,16 @@ type evKind uint8
 const (
 	evTick    evKind = iota + 1 // a node's clock fires
 	evDeliver                   // a message arrives
-	evClient                    // a client submits a command
+	evClient                    // a client starts its next attempt
 	evChaos                     // the fault injector acts
 	evRestart                   // a crashed node comes back
 	evHeal                      // faults stop; the cluster must converge
 	evCheck                     // convergence poll after healing
 	evCrash                     // a targeted crash fires
 	evTamper                    // test hook: silently corrupt a node's persisted log
+	evRequest                   // a client request reaches a node
+	evReply                     // a node's answer reaches a client
+	evTimeout                   // a client gives up waiting for an answer
 )
 
 // event is one scheduled occurrence. Events with equal time run in the order
@@ -33,6 +36,8 @@ type event struct {
 	epoch int // incarnation of node the event belongs to
 	arg   int // evCrash: how long the node stays down (ms), 0 for the default
 	msg   raft.Message
+	req   int   // evRequest, evReply, evTimeout: index into cluster.reqs
+	rep   reply // evReply: what the node answered
 }
 
 type eventQueue []*event

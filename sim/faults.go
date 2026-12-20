@@ -2,53 +2,6 @@ package sim
 
 import "github.com/tejalgoyal2/chainlog/raft"
 
-// onClient submits the next command (or retries a rejected one) to the node the
-// client believes is the leader. A command counts as acknowledged only once it
-// is applied, which is to say committed.
-func (c *cluster) onClient() {
-	if !c.clientOn || c.now >= c.stopAt {
-		return
-	}
-	defer func() {
-		c.push(event{at: c.now + Time(c.clientRng.Range(20, 80)), kind: evClient})
-	}()
-
-	if c.pending == 0 {
-		c.cmds = append(c.cmds, cmdState{submitted: true})
-		c.pending, c.tries = uint64(len(c.cmds)), 0
-		c.stats.CommandsSent++
-	}
-	target := c.hint
-	if target < 0 || c.clientRng.Chance(150) {
-		target = c.clientRng.Intn(len(c.nodes))
-	}
-	n := c.nodes[target]
-	c.tries++
-	accepted := false
-	if n.up {
-		idx, term, err := n.node.Propose(makeCmd(c.pending, c.clientRng.Intn(13)))
-		switch err {
-		case nil:
-			accepted = true
-			c.maybeCrashSoon(target, c.crashOnProposePM, 15, 0)
-			c.hint = target
-			c.tr.printf(c.now, "client cmd=%d -> n%d index=%d term=%d", c.pending, n.id, idx, term)
-			c.settle(target)
-		default:
-			if l := n.node.Status().Leader; l != 0 {
-				c.hint = int(l) - 1
-			} else {
-				c.hint = -1
-			}
-		}
-	} else {
-		c.hint = -1
-	}
-	if accepted || c.tries >= 8 {
-		c.pending = 0 // an unacknowledged command may be lost; only acked ones are promised
-	}
-}
-
 // onChaos applies one random fault and schedules the next.
 func (c *cluster) onChaos() {
 	if c.healed {
@@ -176,7 +129,7 @@ func (c *cluster) crash(i, downFor int) {
 	if !n.up {
 		return
 	}
-	n.up, n.node = false, nil
+	n.up, n.node, n.props, n.reads = false, nil, nil, nil
 	n.epoch++ // invalidate its pending tick
 	c.stats.Crashes++
 	c.tr.printf(c.now, "chaos crash n%d (log=%d term=%d)", n.id, len(n.log), n.hs.Term)

@@ -5,12 +5,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/anishathalye/porcupine"
 )
 
 var (
@@ -19,7 +22,23 @@ var (
 	nodesFlag     = flag.String("nodes", "3,5", "comma-separated cluster sizes to sweep")
 	seedFlag      = flag.Uint64("seed", 0, "TestReplay: the seed to replay")
 	traceFlag     = flag.String("trace-out", "", "TestReplay: write the full event trace to this file ('-' for stdout)")
+	linEveryFlag  = flag.Int("lin-every", 1, "TestSeeds: check client-history linearizability on every Nth seed (0 = never)")
+	linLimitFlag  = flag.Duration("lin-timeout", 10*time.Second, "linearizability check time limit per history; a timeout is inconclusive, not a pass")
 )
+
+// writeViz writes Porcupine's HTML visualization of a failed history to a temp
+// file and returns its path.
+func writeViz(r Result) string {
+	f, err := os.CreateTemp("", fmt.Sprintf("chainlog-seed%d-n%d-*.html", r.Seed, r.Nodes))
+	if err != nil {
+		return "(could not create the visualization file: " + err.Error() + ")"
+	}
+	defer f.Close()
+	if err := Visualize(r.History, f); err != nil {
+		return "(visualization failed: " + err.Error() + ")"
+	}
+	return filepath.Clean(f.Name())
+}
 
 func nodeSizes(t testing.TB) []int {
 	var out []int
@@ -52,6 +71,7 @@ func sweep(t *testing.T, nodes int) {
 	start := time.Now()
 	seeds := *seedsFlag
 	results := make([]Result, seeds)
+	lin := make([]linOutcome, seeds)
 	var wg sync.WaitGroup
 	jobs := make(chan int)
 	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
@@ -59,7 +79,14 @@ func sweep(t *testing.T, nodes int) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				results[i] = Run(Config{Seed: *seedStartFlag + uint64(i), Nodes: nodes})
+				r := Run(Config{Seed: *seedStartFlag + uint64(i), Nodes: nodes})
+				if r.Violation == nil && *linEveryFlag > 0 && i%*linEveryFlag == 0 {
+					began := time.Now()
+					lin[i].checked = true
+					lin[i].res = CheckLinearizable(r.History, *linLimitFlag)
+					lin[i].took = time.Since(began)
+				}
+				results[i] = r
 			}
 		}()
 	}
@@ -70,8 +97,22 @@ func sweep(t *testing.T, nodes int) {
 	wg.Wait()
 
 	var tot Stats
+	var ls linStats
 	failed := 0
-	for _, r := range results {
+	for i, r := range results {
+		ls.add(lin[i], r)
+		if lin[i].res == porcupine.Illegal {
+			failed++
+			if failed <= 5 {
+				t.Errorf("seed %d (%d nodes): history of %d ops is not linearizable\n  replay: %s\n  visualization: %s",
+					r.Seed, nodes, len(r.History), replayCmd(r.Seed, nodes), writeViz(r))
+			}
+			continue
+		}
+		if lin[i].res == porcupine.Unknown {
+			t.Logf("seed %d (%d nodes): linearizability check inconclusive after %v (%d ops, %d pending appends); replay: %s",
+				r.Seed, nodes, *linLimitFlag, len(r.History), r.Stats.PendingOps, replayCmd(r.Seed, nodes))
+		}
 		tot.Events += r.Stats.Events
 		tot.MessagesSent += r.Stats.MessagesSent
 		tot.DroppedRandom += r.Stats.DroppedRandom
@@ -96,9 +137,56 @@ func sweep(t *testing.T, nodes int) {
 		nodes, seeds, failed, time.Since(start).Round(time.Millisecond), tot.Events, tot.MessagesSent,
 		tot.DroppedRandom, tot.DroppedPartiton, tot.DroppedNodeDown, tot.Duplicated,
 		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength)
+	t.Log(ls.String(nodes))
+	// A history with many unresolved appends can defeat the search. That is
+	// inconclusive, not a pass and not a failure, but if it becomes common the
+	// check has stopped covering the sweep, so it fails the run.
+	if ls.unknown*1000 > ls.checked {
+		t.Errorf("%d of %d linearizability checks were inconclusive (more than 0.1%%)", ls.unknown, ls.checked)
+	}
 	if failed > 5 {
 		t.Errorf("... and %d more failing seeds", failed-5)
 	}
+}
+
+type linOutcome struct {
+	checked bool
+	res     porcupine.CheckResult
+	took    time.Duration
+}
+
+// linStats summarizes the Porcupine side of a sweep.
+type linStats struct {
+	checked, illegal, unknown int
+	ops, pending, maxOps      int
+	checkTime, maxCheck       time.Duration
+}
+
+func (l *linStats) add(o linOutcome, r Result) {
+	if !o.checked {
+		return
+	}
+	l.checked++
+	switch o.res {
+	case porcupine.Illegal:
+		l.illegal++
+	case porcupine.Unknown:
+		l.unknown++
+	}
+	l.ops += len(r.History)
+	l.pending += r.Stats.PendingOps
+	l.maxOps = max(l.maxOps, len(r.History))
+	l.checkTime += o.took
+	l.maxCheck = max(l.maxCheck, o.took)
+}
+
+func (l linStats) String(nodes int) string {
+	if l.checked == 0 {
+		return fmt.Sprintf("%d nodes: linearizability not checked", nodes)
+	}
+	return fmt.Sprintf("%d nodes: linearizability checked on %d seeds: %d illegal, %d timed out | history length avg %.0f, max %d, pending appends avg %.1f | check time avg %v, max %v",
+		nodes, l.checked, l.illegal, l.unknown, float64(l.ops)/float64(l.checked), l.maxOps,
+		float64(l.pending)/float64(l.checked), (l.checkTime / time.Duration(l.checked)).Round(time.Microsecond), l.maxCheck.Round(time.Millisecond))
 }
 
 // TestReplay re-runs one seed, optionally dumping the whole trace.
@@ -124,6 +212,13 @@ func TestReplay(t *testing.T) {
 	t.Logf("seed %d, %d nodes: %d events, trace %s, end t=%d", r.Seed, r.Nodes, r.Stats.Events, r.TraceHash[:16], r.EndTime)
 	if r.Violation != nil {
 		t.Fatalf("%v\nlast events:\n%s", r.Violation, strings.Join(r.Tail, ""))
+	}
+	res := CheckLinearizable(r.History, *linLimitFlag)
+	t.Logf("history: %d ops (%d pending), linearizability %s", len(r.History), r.Stats.PendingOps, res)
+	if res == porcupine.Illegal {
+		t.Fatalf("history is not linearizable; visualization: %s", writeViz(r))
+	} else if res != porcupine.Ok {
+		t.Logf("linearizability check inconclusive (timed out after %v); raise -lin-timeout", *linLimitFlag)
 	}
 }
 
@@ -168,8 +263,8 @@ func TestGoldenTraces(t *testing.T) {
 		nodes int
 		hash  string
 	}{
-		{1, 3, "d89ce62bb3811e10213bbdfcd82f031384916d2f52a6f45e549929c904677443"},
-		{1, 5, "67cc6c697fdaa0c6775c51bf6f3ce4a2657cc24e776293965527d821db9d726c"},
+		{1, 3, "12c122970c9bfb912d8d6c7d853f7936951e3012fc802d98825589f0ddab6d53"},
+		{1, 5, "fc7e90cd301bc8d167959101b10acf51d9bf10864640a8bcb6400c21a3c43973"},
 	}
 	for _, g := range golden {
 		r := Run(Config{Seed: g.seed, Nodes: g.nodes})

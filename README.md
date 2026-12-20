@@ -14,7 +14,10 @@ scratch and tested by deterministic simulation.
 - Deterministic simulation testing, the approach used by FoundationDB and
   TigerBeetle. One seed fixes every fault and every scheduling decision, and any
   failure replays exactly.
-- Standard library only. No dependencies.
+- Linearizable reads (ReadIndex), and a check of every simulated client history
+  with [Porcupine](https://github.com/anishathalye/porcupine).
+- The `raft` package uses only the standard library. Porcupine is the one
+  dependency, used by the simulator.
 
 ## Why a deterministic core
 
@@ -50,8 +53,8 @@ platform behaviour (map iteration order, scheduling) into a run would fail CI.
 
 ## What the simulator does to the cluster
 
-Clusters of 3 and 5 nodes run for 30 virtual seconds of chaos with clients
-submitting commands throughout, then the faults stop and the cluster must
+Clusters of 3 and 5 nodes run for 30 virtual seconds of chaos with three clients
+appending and reading throughout, then the faults stop and the cluster must
 converge.
 
 | Fault | How |
@@ -78,8 +81,83 @@ After every step, in `sim/invariants.go`:
 | No lost acknowledged writes | after healing, every command that was acknowledged as committed is applied on every node |
 | Liveness after heal | the cluster elects a leader and all nodes converge within 30 virtual seconds |
 
+One more check runs after each run rather than after each step: Porcupine
+verifies that the client history is linearizable (see below).
+
 The checkers have their own tests (`sim/invariants_test.go`): each stays quiet on
 a legal history and fires on a hand-built illegal one.
+
+## Linearizable reads
+
+A read served from the leader's own state is wrong whenever that leader has been
+replaced without knowing it. A leader cut off from the others hears nothing, so
+it keeps believing it leads, while a new leader elsewhere commits writes that
+the old one never sees. A client that reads from the old leader after one of
+those writes was acknowledged gets old data back.
+
+`node.ReadIndex(ctx)` is the dissertation's section 6.4 answer. On a leader it
+works like this:
+
+1. The read waits until the leader has committed an entry of its own term (the
+   no-op every new leader appends does it). Until then the leader's commit
+   index can lag behind writes the previous leader already acknowledged, so it
+   is not a safe read point.
+2. The leader records its commit index as the read index.
+3. It sends a heartbeat round and waits for a quorum to answer. A quorum
+   answering in this term means no other leader can have been elected since the
+   round began, because the new leader would need a vote from one of those
+   nodes. The round number travels in `Message.ReadRound` and the follower echoes
+   it, so an answer to an older heartbeat cannot confirm a newer read.
+4. The leader reports `ReadState{Index, Ctx}` in `Ready.ReadStates`. The host
+   serves the read once it has applied through `Index`.
+
+Reads that arrive while a round is in flight wait and share the next one, so a
+burst costs two rounds, not one per read. A follower returns `ErrNotLeader`;
+there is no forwarding yet. A leader that loses leadership drops its pending
+reads without a report, and the host fails them itself.
+
+The only change to the wire type is `Message.ReadRound uint64`, set on `MsgApp`
+and echoed on `MsgAppResp`. It is zero on ordinary heartbeats.
+
+## Checking the client history
+
+The simulated clients sit outside the cluster and reach any node directly, so a
+client can still talk to a leader the rest of the cluster has replaced. Each
+client runs one operation at a time, `Append(payload)` or `Read()`, with 1-6 ms
+of latency each way and a timeout of 1-2 seconds.
+
+- An Append is answered once its entry is applied on the node that took it. A
+  Read is answered after ReadIndex confirms and the node has applied through the
+  read index; it returns the committed prefix as a length and a head digest.
+- A node that refuses (not the leader, or down) had no effect. The client tries
+  another node, and the attempt is not in the history.
+- A timeout is ambiguous. The Append may be applied now, later, or never. The
+  history records it as invoked and never returned, and the client retries on a
+  different node as a new attempt with a new command id, so one logical write can
+  end up in the log twice.
+
+The history is checked against a sequential model of the log. State is the list
+of commands applied; Append adds one; Read must return exactly that state. The
+model compares a digest chained over command ids, not the Raft head hash, because
+the Raft hash covers the term and index of each entry and the model cannot know
+those for an Append whose answer never arrived. The Raft hash chain is checked by
+its own invariant.
+
+Details that affect what the check means:
+
+- Call and return times are simulator event numbers, not milliseconds. Several
+  events share a millisecond, and Porcupine treats equal timestamps as
+  concurrent, which would hide a stale read that began in the same millisecond
+  as an acknowledgement.
+- A pending Append that was never applied on any node is dropped from the
+  history before checking. Porcupine may leave a pending operation out anyway,
+  so the verdict is unchanged, and it matters for speed: each pending
+  operation stays concurrent with every later one. A read that saw a command no
+  Append accounts for is still reported.
+- The time limit is 10 seconds a history. A timeout is reported as inconclusive,
+  not as a pass. The sweep fails if more than 0.1% of checks are inconclusive.
+- On a violation the sweep prints the seed and writes Porcupine's HTML
+  visualization to a temp file.
 
 ## Running it
 
@@ -89,7 +167,11 @@ go test -race ./...
 
 go test ./sim -run TestSeeds -seeds=2000 -v     # 2000 seeds per cluster size
 go test ./sim -run TestSeeds -seeds=10000 -seed-start=100000 -nodes=5 -v
+go test ./sim -run TestSeeds -seeds=2000 -lin-every=0     # invariants only, no Porcupine
 ```
+
+`-lin-every=N` checks linearizability on every Nth seed (default 1, every seed)
+and `-lin-timeout` sets the per-history limit.
 
 When a seed breaks an invariant the sweep prints the violation, the last events,
 and the command to replay it:
@@ -99,53 +181,71 @@ go test ./sim -run TestReplay -seed=1234 -nodes=5 -v
 go test ./sim -run TestReplay -seed=1234 -nodes=5 -v -trace-out=trace.txt   # full trace
 ```
 
-`scripts/mutation-check.sh` plants eight known Raft mistakes, one at a time, into
-a throwaway copy of the code and checks that the tests notice.
+`scripts/mutation-check.sh` plants nine known mistakes, one at a time, into a
+throwaway copy of the code and checks that the tests notice.
 
 ## Results
 
 Measured on a 12-core Apple Silicon laptop, every fault on, all invariants
-checked after every step:
+checked after every step, and Porcupine checking the client history of every
+seed:
 
-| Sweep | Seeds | Result | Wall time |
+| Sweep | Seeds | Porcupine | Wall time |
 | --- | --- | --- | --- |
-| 3 nodes, seeds 1-2000 | 2,000 | 0 failures | 4.7 s |
-| 5 nodes, seeds 1-2000 | 2,000 | 0 failures | 10.4 s |
-| 3 nodes, seeds 100000-109999 | 10,000 | 0 failures | 21 s |
-| 5 nodes, seeds 100000-109999 | 10,000 | 0 failures | 55 s |
+| 3 nodes, seeds 1-2000 | 2,000 | 0 illegal, 0 inconclusive | 4.3 s |
+| 5 nodes, seeds 1-2000 | 2,000 | 0 illegal, 0 inconclusive | 9.2 s |
+| 3 nodes, seeds 100000-109999 | 10,000 | 0 illegal, 1 inconclusive | 23 s |
+| 5 nodes, seeds 100000-109999 | 10,000 | 0 illegal, 0 inconclusive | 41 s |
 
-The 24,000 runs together covered about 500 million simulated events and 257
-million messages (13 million dropped at random, 49 million cut by partitions, 10
-million sent to a crashed node), with 447,000 injected partitions, 617,000 node
-crashes and 466,000 leader elections. Clients had 7.2 million commands
-acknowledged as committed, and every one of them was found on every node after
-healing.
+All 24,000 runs passed every invariant. Porcupine checked 24,000 histories,
+about 10.8 million client operations, and found no violation. One check (seed
+101055, 3 nodes, 318 operations, 21 pending appends) hit the 10 second limit and
+is inconclusive. Histories average 418 operations with 3 nodes (longest 872) and
+478 with 5 nodes (longest 895), of which about 9 and 10 are appends the client
+never saw return. A check takes under 3 ms on average.
+
+The runs together covered about 610 million simulated events and 283 million
+messages (14 million dropped at random, 52 million cut by partitions, 10 million
+sent to a crashed node), with 446,000 injected partitions, 557,000 node crashes
+and 444,000 leader elections. Clients made 14 million append attempts; 6.0
+million commands were applied, and every acknowledged one was found on every
+node after healing.
 
 A green run only means something if the simulator can go red. So
-`scripts/mutation-check.sh` plants known Raft mistakes and checks which suites
-notice (1,000 seeds per cluster size):
+`scripts/mutation-check.sh` plants known mistakes and checks which suites notice
+(1,000 seeds per cluster size). The sweep runs twice, once with the continuous
+invariants only and once with Porcupine added:
 
-| Planted bug | Table tests | Seed sweep |
-| --- | --- | --- |
-| Quorum is one vote too small | caught | caught (seed 1, Election Safety) |
-| Vote granted without the log up-to-date check | caught | caught (seed 1, Leader Completeness) |
-| `votedFor` not persisted | caught | caught (seed 541, Election Safety) |
-| Follower truncates on every AppendEntries | caught | caught (seed 1, committed index overwritten) |
-| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | caught (seed 1) |
-| Commit counts entries from older terms (Figure 8) | caught | survived |
-| New leader appends no no-op | caught | survived |
-| Stale rejections move `nextIndex` | caught | survived |
+| Planted bug | Table tests | Sweep, invariants only | Sweep, with Porcupine |
+| --- | --- | --- | --- |
+| Quorum is one vote too small | caught | caught (seed 1, Election Safety) | caught (same) |
+| Vote granted without the log up-to-date check | caught | caught (seed 1, Leader Completeness) | caught (same) |
+| `votedFor` not persisted | caught | caught (seed 20, Election Safety) | caught (same) |
+| Follower truncates on every AppendEntries | caught | caught (seed 1, committed index overwritten) | caught (same) |
+| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | caught (seed 2, panic) | caught (same) |
+| New leader appends no no-op | caught | caught (seed 84, liveness) | caught (same) |
+| Commit counts entries from older terms (Figure 8) | caught | survived | survived |
+| Stale rejections move `nextIndex` | caught | survived | survived |
+| Leader serves reads without the quorum confirmation | caught | survived | caught (seed 4, 3 nodes) |
 
-The three the sweep misses are not safety bugs the sweep should see in this
-setup. A new leader appends its no-op before it replicates anything, which masks
-the Figure 8 hazard, so only a table test that sets up the exact log catches it.
-The other two cost liveness or speed rather than safety, and clients keep
-submitting until after the heal. The table tests are the primary defence for
-those rules, and the sweep is the primary defence for the interleavings.
+The last row is what Porcupine adds. With the quorum round skipped, a leader in
+a minority partition answers reads from its own stale state. Every Raft
+invariant still holds, because nothing about the log is wrong; only the answers
+are. 266 of 1,000 histories with 3 nodes and 200 of 1,000 with 5 nodes are not
+linearizable, and the first is seed 4 (3 nodes).
+
+Two mutants survive both sweeps and are caught only by table tests. The Figure 8
+hazard needs an exact log that the sweep's new leaders mask by appending their
+no-op first, and stale rejections cost speed, not safety. The table tests are the
+primary defence for those rules, and the sweep is the primary defence for the
+interleavings. The no-op mutant survived the sweep before the clients were
+rewritten and is now caught as a liveness failure (seed 84). I did not
+investigate why the old clients missed it.
 
 [BUGS.md](BUGS.md) lists what the simulator found while this was built: one bug in
 the simulator's own bootstrap, and one weakness in its fault model that the
-mutation check exposed. No bug in the Raft core has been found by the sweep.
+mutation check exposed. No bug in the Raft core, including ReadIndex, has been
+found by the sweep or by Porcupine.
 
 ## Storage
 
@@ -216,13 +316,15 @@ Reproduce with `go test ./wal -run xxx -bench Save -benchtime 1000x`.
 
 ```
 raft/    the deterministic core
-  node.go       Step / Tick / Propose / Ready; election, replication, commit rule
+  node.go       Step / Tick / Propose / ReadIndex / Ready; election, replication, commit rule
   log.go        in-memory log with the hash chain, conflict detection, unstable suffix
   chain.go      hash function, NewEntry, Verify
-  types.go      Entry, Message, HardState, Ready
+  types.go      Entry, Message, HardState, ReadState, Ready
 sim/     the simulator
   cluster.go    virtual clock event loop, hosts the nodes, persists, sends, applies
-  faults.go     clients, chaos schedule, crash/restart, healing, final checks
+  faults.go     chaos schedule, crash/restart, healing, final checks
+  client.go     simulated clients, client requests, the history
+  linearize.go  the sequential model of the log and the Porcupine check
   network.go    link faults; queue.go event queue; rand.go seeded PRNG; trace.go
   invariants.go the checkers
 wal/     the on-disk store
@@ -236,13 +338,14 @@ scripts/mutation-check.sh
 ## Scope
 
 In: Leader election, log replication, the commit rule, persistence of term,
-vote and log, the conflict-index optimisation, the hash chain, the simulator and
-its checkers.
+vote and log, the conflict-index optimisation, the hash chain, ReadIndex reads,
+the simulator with its clients and checkers, and Porcupine on the client history.
 
 Out for now:
 
 - Snapshots and log compaction. The whole log is kept and replayed after a
   restart. The log is indexed without an offset today; snapshots will add one.
+- Reads on followers, or forwarding them to the leader.
 - Membership changes. The peer set is fixed at start.
 - Pre-vote and leader leases. A node coming back from a partition with an
   inflated term can force a healthy leader to step down. This costs availability,
@@ -262,7 +365,4 @@ checkpoint, another service), which is a phase 2 item.
 - Wiring the write-ahead log into the node runtime, and having the simulator
   inject torn and partial writes through it.
 - A gRPC transport and real multi-process nodes behind the same `Ready` loop.
-- [Porcupine](https://github.com/anishathalye/porcupine) linearizability checking
-  of the client history.
-- ReadIndex linearizable reads.
 - A five-node Docker Compose test that `kill -9`s nodes.

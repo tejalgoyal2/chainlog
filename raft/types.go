@@ -95,6 +95,20 @@ type Message struct {
 	// ChainFault is set when the follower refused the entries because the hash
 	// chain did not verify, as opposed to an ordinary log mismatch.
 	ChainFault bool
+
+	// ReadRound is set on both MsgApp and MsgAppResp. It is non-zero while the
+	// leader is confirming its leadership for ReadIndex (see Node.ReadIndex); a
+	// follower copies it into its reply, which proves it accepted the sender as
+	// leader of Term after the round began. An ordinary heartbeat carries zero.
+	ReadRound uint64
+}
+
+// ReadState says a read may be served: once the host has applied entries up to
+// and including Index, the state machine reflects every write that completed
+// before the read was requested. Ctx is the value passed to Node.ReadIndex.
+type ReadState struct {
+	Index uint64
+	Ctx   []byte
 }
 
 // Ready is everything the host must act on after driving the node. The host
@@ -112,9 +126,15 @@ type Ready struct {
 	// CommittedEntries are newly committed, in order, ready for the state
 	// machine. After a restart the host sees the whole committed log again.
 	CommittedEntries []Entry
+	// ReadStates are reads whose leadership check passed. Serve each once the
+	// state machine has applied through ReadState.Index, which may be in this
+	// same Ready (after CommittedEntries) or a later one. Reads the node could
+	// not confirm are never reported: after losing leadership the host must
+	// fail its outstanding reads itself (compare Status.Term and State).
+	ReadStates []ReadState
 }
 
 // Empty reports whether the host has nothing to do.
 func (r Ready) Empty() bool {
-	return r.HardState == nil && len(r.Entries) == 0 && len(r.Messages) == 0 && len(r.CommittedEntries) == 0
+	return r.HardState == nil && len(r.Entries) == 0 && len(r.Messages) == 0 && len(r.CommittedEntries) == 0 && len(r.ReadStates) == 0
 }

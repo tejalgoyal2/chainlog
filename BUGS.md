@@ -49,9 +49,10 @@ depend on the code under test. The mutant is now caught at seed 541 (3 nodes).
 
 ## What the sweep did not find
 
-No bug in the Raft core or the hash chain has been found by the sweep. The
-current code passes 2,000 seeds and 10,000 further seeds (100000-109999) for
-each of 3 and 5 nodes with every fault on; see the README for the numbers. That
+No bug in the Raft core, the hash chain or ReadIndex has been found by the sweep
+or by Porcupine. The current code passes 2,000 seeds and 10,000 further seeds
+(100000-109999) for each of 3 and 5 nodes with every fault on, with Porcupine
+checking every client history; see the README for the numbers. That
 is evidence, not proof: the sweep samples a large space of schedules and
 checkers only check what they were written to check.
 
@@ -59,3 +60,16 @@ checkers only check what they were written to check.
 
 - `-trace` is already a flag of `go test` (it writes an execution trace), so the
   first replay flag silently overwrote its own output. Renamed `-trace-out`.
+- Porcupine's search blew up on the first client model: histories of about 1,000
+  operations with a few dozen pending appends did not finish in 20 seconds. Each
+  pending append stays concurrent with every later operation, and the digest the
+  model compares encodes order, so permutations of unpinned appends cannot be
+  merged. Two changes fixed it: pending appends that were never applied
+  anywhere are dropped before checking (a pending operation may be left out
+  anyway, so the verdict is the same), and the client timeout went from 300-600
+  ms to 1-2 s, so an append that commits during an election returns normally
+  instead of staying pending. One seed in 24,000 (101055, 3 nodes) still takes
+  more than 10 seconds and is reported as inconclusive.
+- Writing ReadIndex, a finished round started the next one without broadcasting
+  its heartbeats, so queued reads waited for the next tick. The batching table
+  test caught it before the simulator ran.
