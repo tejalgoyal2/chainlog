@@ -147,6 +147,71 @@ those rules, and the sweep is the primary defence for the interleavings.
 the simulator's own bootstrap, and one weakness in its fault model that the
 mutation check exposed. No bug in the Raft core has been found by the sweep.
 
+## Storage
+
+Package `wal` keeps one node's hard state and log on disk. `wal.Open(dir)`
+replays the files and returns a `raft.Restored`; `Save(hs, ents)` takes what
+`raft.Ready` carries (truncate the log to `ents[0].Index-1`, append `ents`, store
+`hs`) and returns only once it is durable.
+
+The directory holds numbered segment files, 64 MB each by default. A segment is
+a run of records:
+
+```
+[length uint32][crc32c uint32][type uint8][payload]
+```
+
+There are three record types: an entry (index, term, prevHash, hash, data), a hard
+state (term, vote) and a truncate (keep entries up to this index). The CRC covers
+the length, type and payload. Truncation is a record, not a rewrite, so it works
+the same inside a segment and across segments, and a written file never changes.
+The cost is that nothing is reclaimed until snapshots exist.
+
+Durability rules:
+
+- Save fsyncs the segment before returning. On macOS that is `F_FULLFSYNC`,
+  because plain fsync does not flush the drive's write cache there. On Linux it
+  is fsync.
+- A new segment is created only after the previous one is fsynced, and the
+  directory is fsynced after each creation.
+- After any write or fsync error the Log refuses further Saves. A failed fsync
+  can leave dirty pages the kernel then reports as clean, so retrying proves
+  nothing.
+
+Recovery rules in `Open`:
+
+- A cut-short or CRC-failing final record of the last segment is a torn write.
+  It is truncated away and logged. Save had not returned for it.
+- A bad record anywhere else is corruption. Open fails and names the segment
+  and offset.
+- After replay the hash chain goes through `raft.Verify`. Records that are
+  well-formed but edited (with the CRC recomputed) fail Open with the first bad
+  index.
+- A failed Open does not modify the files.
+
+One case looks like a torn write and is treated as one: a bit flip in the last
+record's length field that makes it run past the end of the file.
+
+The tests cut the last segment at every byte of the final Save (append,
+hard state, truncate plus append, and the first record of a new segment), and
+flip every bit of a middle record, of the last record of a closed segment and of
+the tail record. They edit an entry with a valid CRC, and compare 60 seeded
+random Save/reopen sequences with an in-memory model.
+
+Save latency with fsync on, measured on the 12-core Apple M4 Pro laptop (macOS,
+internal SSD, `F_FULLFSYNC`), 1,000 Saves per row:
+
+| Entries per Save | Payload | Entries/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | 128 B | 249 | 3.94 ms | 5.86 ms |
+| 1 | 1 KB | 244 | 3.93 ms | 7.97 ms |
+| 64 | 128 B | 15,396 | 3.94 ms | 6.52 ms |
+| 64 | 1 KB | 15,796 | 3.91 ms | 7.78 ms |
+
+One flush costs about 4 ms whatever the size, so throughput comes from batching:
+64 entries in one Save is 64 times the entries per second of 64 Saves of one.
+Reproduce with `go test ./wal -run xxx -bench Save -benchtime 1000x`.
+
 ## Layout
 
 ```
@@ -160,6 +225,11 @@ sim/     the simulator
   faults.go     clients, chaos schedule, crash/restart, healing, final checks
   network.go    link faults; queue.go event queue; rand.go seeded PRNG; trace.go
   invariants.go the checkers
+wal/     the on-disk store
+  doc.go        format, durability and recovery rules
+  log.go        Open, Save, Close, segment rotation
+  replay.go     replay and the torn-write vs corruption decision
+  record.go     record encoding and CRC; sync*.go fsync per platform
 scripts/mutation-check.sh
 ```
 
@@ -177,7 +247,8 @@ Out for now:
 - Pre-vote and leader leases. A node coming back from a partition with an
   inflated term can force a healthy leader to step down. This costs availability,
   not safety, and the sweep exercises it constantly.
-- A real disk. The simulator's "disk" is a slice that survives crashes.
+- A real disk in the simulator. Its "disk" is a slice that survives crashes; package
+  `wal` is tested on its own and is not yet wired in.
 
 Limits of the hash chain: It detects edits, reordering and a spliced
 entry, and the first index it reports is the first record that is provably
@@ -188,9 +259,8 @@ checkpoint, another service), which is a phase 2 item.
 
 ## Phase 2
 
-- A write-ahead log with CRC checksums and fsync, replacing the in-memory disk.
-  The `Ready` contract (persist, then send) is already shaped for it, and the
-  simulator can then inject torn and partial writes.
+- Wiring the write-ahead log into the node runtime, and having the simulator
+  inject torn and partial writes through it.
 - A gRPC transport and real multi-process nodes behind the same `Ready` loop.
 - [Porcupine](https://github.com/anishathalye/porcupine) linearizability checking
   of the client history.
