@@ -1,6 +1,10 @@
 package wal
 
-import "github.com/tejalgoyal2/chainlog/raft"
+import (
+	"os"
+
+	"github.com/tejalgoyal2/chainlog/raft"
+)
 
 // The audit store in package store frames its records the way the log does, so
 // that one CRC and one torn-write rule cover both. These are the pieces it
@@ -33,3 +37,10 @@ func EncodeEntry(e raft.Entry) []byte { return entryPayload(e) }
 
 // DecodeEntry parses the payload of an entry record.
 func DecodeEntry(p []byte) (raft.Entry, error) { return decodeEntry(p) }
+
+// SyncFile flushes f to stable storage the way the log does: F_FULLFSYNC on
+// macOS, fsync elsewhere.
+func SyncFile(f *os.File) error { return syncFile(f) }
+
+// SyncDir flushes a directory, so a created or deleted file is durable.
+func SyncDir(dir string) error { return syncDir(dir) }
