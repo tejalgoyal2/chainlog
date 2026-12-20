@@ -18,9 +18,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/tejalgoyal2/chainlog/internal/daemon"
-	"github.com/tejalgoyal2/chainlog/node"
 	"github.com/tejalgoyal2/chainlog/raft"
 	"github.com/tejalgoyal2/chainlog/transport/pb"
+	"github.com/tejalgoyal2/chainlog/wal"
 )
 
 // Timing used by every test here; the same as chainlogd's defaults.
@@ -34,7 +34,7 @@ type member struct {
 	id         raft.ID
 	peerAddr   string
 	clientAddr string
-	store      *node.MemStorage
+	dir        string // the member's write-ahead log directory
 
 	peerLis, clientLis net.Listener // held until the member starts
 	cancel             context.CancelFunc
@@ -61,7 +61,7 @@ func listen(t testing.TB) net.Listener {
 func newCluster(t testing.TB, size int) *cluster {
 	c := &cluster{peers: map[raft.ID]string{}}
 	for i := 1; i <= size; i++ {
-		m := &member{id: raft.ID(i), store: &node.MemStorage{}, peerLis: listen(t), clientLis: listen(t)}
+		m := &member{id: raft.ID(i), dir: t.TempDir(), peerLis: listen(t), clientLis: listen(t)}
 		m.peerAddr, m.clientAddr = m.peerLis.Addr().String(), m.clientLis.Addr().String()
 		c.peers[m.id] = m.peerAddr
 		conn, err := grpc.NewClient(m.clientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -83,10 +83,14 @@ func newCluster(t testing.TB, size int) *cluster {
 	return c
 }
 
-// start boots m from whatever its storage holds. After a stop the listeners are
-// reopened on the same addresses.
+// start boots m from whatever its write-ahead log holds. After a stop the
+// listeners are reopened on the same addresses.
 func (c *cluster) start(t testing.TB, m *member) {
 	var err error
+	store, restored, err := wal.Open(m.dir)
+	if err != nil {
+		t.Fatalf("node %d: open wal: %v", m.id, err)
+	}
 	if m.peerLis == nil {
 		if m.peerLis, err = relisten(m.peerAddr); err != nil {
 			t.Fatal(err)
@@ -100,7 +104,7 @@ func (c *cluster) start(t testing.TB, m *member) {
 	cfg := daemon.Config{
 		ID: m.id, Peers: c.peers,
 		PeerListener: m.peerLis, ClientListener: m.clientLis,
-		Storage: m.store, Restored: m.store.Restored(),
+		Storage: store, Restored: restored,
 		TickInterval: tick, ElectionTicks: electionTicks, HeartbeatTicks: heartbeatTicks,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -214,4 +218,33 @@ func (c *cluster) verifyAll(ctx context.Context, t testing.TB) {
 			t.Fatalf("node %d verify: %v %v", m.id, v, err)
 		}
 	}
+}
+
+func (c *cluster) stopAll(t testing.TB) {
+	for _, m := range c.members {
+		c.stop(t, m)
+	}
+}
+
+func (c *cluster) startAll(t testing.TB) {
+	for _, m := range c.members {
+		c.start(t, m)
+	}
+}
+
+// readDisks opens each stopped member's write-ahead log and returns the
+// entries it recovers. Every member must be stopped: the log holds a lock.
+func (c *cluster) readDisks(t testing.TB) [][]raft.Entry {
+	out := make([][]raft.Entry, len(c.members))
+	for i, m := range c.members {
+		l, restored, err := wal.Open(m.dir)
+		if err != nil {
+			t.Fatalf("node %d: reopen wal: %v", m.id, err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out[i] = restored.Entries
+	}
+	return out
 }

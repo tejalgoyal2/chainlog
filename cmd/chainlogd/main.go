@@ -1,7 +1,7 @@
 // Command chainlogd runs one chainlog node.
 //
 //	chainlogd --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 \
-//	          --client-addr 127.0.0.1:8001
+//	          --client-addr 127.0.0.1:8001 --data-dir /var/lib/chainlog/1
 //
 // --peers lists every member, this node included, with the address peers use
 // to reach it. This node listens on its own entry.
@@ -23,6 +23,7 @@ import (
 	"github.com/tejalgoyal2/chainlog/internal/daemon"
 	"github.com/tejalgoyal2/chainlog/node"
 	"github.com/tejalgoyal2/chainlog/raft"
+	"github.com/tejalgoyal2/chainlog/wal"
 )
 
 func main() {
@@ -37,7 +38,7 @@ func run() error {
 		id            = flag.Uint64("id", 0, "this node's id (nonzero)")
 		peersFlag     = flag.String("peers", "", "all members as id=host:port,... including this node")
 		clientAddr    = flag.String("client-addr", "", "address to serve the client API on")
-		dataDir       = flag.String("data-dir", "", "directory for durable state (empty: memory only)")
+		dataDir       = flag.String("data-dir", "", "directory for the write-ahead log (empty: memory only, nothing survives a restart)")
 		tick          = flag.Duration("tick", 10*time.Millisecond, "length of one raft tick")
 		electionTicks = flag.Int("election-ticks", 30, "ticks without a leader before a follower campaigns (timeout is randomised up to twice this)")
 		heartbeat     = flag.Int("heartbeat-ticks", 3, "ticks between leader heartbeats")
@@ -89,16 +90,21 @@ func run() error {
 	})
 }
 
-// openStorage is the one place that picks the storage backend.
-//
-// TODO(wal): when package wal is merged, a non-empty dir becomes
-// `l, restored, err := wal.Open(dir)` and returns l as the node.Storage. Until
-// then every run starts from an empty log and nothing survives a restart.
+// openStorage picks the storage backend. With a data directory it opens the
+// write-ahead log there and returns the state it recovered, so a restarted node
+// resumes with its term, vote and log. Without one the node keeps everything in
+// memory and a restart forgets it, which is only safe for experiments.
 func openStorage(dir string, log *slog.Logger) (node.Storage, raft.Restored, error) {
-	if dir != "" {
-		log.Warn("--data-dir is ignored until the wal package is merged; state is memory only", "dir", dir)
+	if dir == "" {
+		log.Warn("no --data-dir: state is memory only and a restart loses it")
+		return &node.MemStorage{}, raft.Restored{}, nil
 	}
-	return &node.MemStorage{}, raft.Restored{}, nil
+	l, restored, err := wal.Open(dir)
+	if err != nil {
+		return nil, raft.Restored{}, fmt.Errorf("open %s: %w", dir, err)
+	}
+	log.Info("wal opened", "dir", dir, "entries", len(restored.Entries), "term", restored.HardState.Term)
+	return l, restored, nil
 }
 
 // parsePeers parses "1=host:port,2=host:port".
