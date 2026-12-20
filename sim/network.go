@@ -47,15 +47,3 @@ func (nw *network) delay() Time {
 	}
 	return d
 }
-
-// anyBlocked reports whether any link is currently cut.
-func (nw *network) anyBlocked() bool {
-	for i := range nw.blocked {
-		for j := range nw.blocked[i] {
-			if nw.blocked[i][j] {
-				return true
-			}
-		}
-	}
-	return false
-}

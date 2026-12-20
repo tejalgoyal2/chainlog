@@ -101,11 +101,3 @@ func (a *auditLog) head() raft.Hash {
 	}
 	return a.ents[len(a.ents)-1].Hash
 }
-
-// at returns the entry at index i (1-based).
-func (a *auditLog) at(i uint64) (raft.Entry, bool) {
-	if i == 0 || i > a.length() {
-		return raft.Entry{}, false
-	}
-	return a.ents[i-1], true
-}

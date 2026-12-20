@@ -37,14 +37,6 @@ func newTestNode(t *testing.T, id ID, n int, hs HardState, terms ...uint64) *Nod
 // drain returns the node's outgoing messages.
 func drain(n *Node) []Message { return n.Ready().Messages }
 
-// lastTermOf returns term of last entry of mkLog(terms...).
-func lastOf(terms []uint64) (idx, term uint64) {
-	if len(terms) == 0 {
-		return 0, 0
-	}
-	return uint64(len(terms)), terms[len(terms)-1]
-}
-
 // become drives a node to leader of its current-or-next term by campaigning and
 // granting votes from every peer.
 func become(t *testing.T, n *Node) {
