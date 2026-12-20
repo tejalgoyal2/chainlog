@@ -53,7 +53,7 @@ mutant "commit entries from older terms (Figure 8)" raft/node.go \
 mutant "follower commits LeaderCommit, not min(LeaderCommit, last new entry)" raft/node.go \
   's/minU64\(m\.LeaderCommit, lastNew\)/m.LeaderCommit/'
 mutant "grant votes without the log up-to-date check" raft/node.go \
-  's/grant := canVote && upToDate/_ = upToDate\n\tgrant := canVote/'
+  's/grant := canVote && n\.logUpToDate\(m\)/grant := canVote/'
 mutant "votedFor is not persisted" raft/node.go \
   's/return HardState\{Term: n\.term, VotedFor: n\.votedFor\}/return HardState{Term: n.term}/'
 mutant "leader counts a majority as one less than a quorum" raft/node.go \
