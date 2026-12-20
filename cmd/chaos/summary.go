@@ -32,6 +32,7 @@ type summary struct {
 	AppliedTwice     int      `json:"requests_applied_twice"`
 	VerifyFailures   int      `json:"verify_failures"`
 	PendingOps       int      `json:"pending_operations"`
+	PortMismatches   int      `json:"docker_port_mismatches"`
 	Windows          int      `json:"windows"`
 	WindowsOK        int      `json:"windows_linearizable"`
 	WindowsUnknown   int      `json:"windows_inconclusive"`
@@ -73,6 +74,7 @@ func summarize(seed uint64, dur time.Duration, workers []*worker, st *stats, fl 
 	fl.mu.Unlock()
 	s.LogLength, s.AcksChecked, s.LostWrites = res.logLength, res.acksChecked, res.lostWrites
 	s.ExtraEntries, s.AppliedTwice, s.VerifyFailures, s.PendingOps = res.extraEntries, res.appliedTwice, res.verifyFailures, res.pendingOps
+	s.PortMismatches = res.portMismatches
 	s.Windows, s.WindowsOK, s.WindowsUnknown, s.WindowsIllegal = res.windows, res.windowsOK, res.windowsUnknown, res.windowsIllegal
 	for _, w := range ws {
 		s.LargestWindow = max(s.LargestWindow, len(w.ops))
@@ -124,6 +126,7 @@ func (s summary) text() string {
 	row("extra entries from racing retries", fmt.Sprintf("%d (marked duplicate, never applied)", s.ExtraEntries))
 	row("verify failures", s.VerifyFailures)
 	row("operations left pending", s.PendingOps)
+	row("docker port answered as another node", s.PortMismatches)
 	row("history windows", fmt.Sprintf("%d (%d ok, %d inconclusive, %d illegal; largest %d operations)", s.Windows, s.WindowsOK, s.WindowsUnknown, s.WindowsIllegal, s.LargestWindow))
 	if s.FullChecked {
 		row("whole history in one piece", s.FullResult)

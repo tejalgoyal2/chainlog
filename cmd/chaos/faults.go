@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -244,6 +245,7 @@ func (n *nemesis) killLeader(ctx context.Context) bool {
 				n.fo.recordKillLatency(cmdTook)
 			} else {
 				n.log.logf("FAILOVER after killing n%d: no append acknowledged within the limit", ldr.id)
+				n.diagnose(ctx)
 			}
 		}()
 		// The node comes back after its hold whether or not a new leader has
@@ -262,6 +264,19 @@ func (n *nemesis) killLeader(ctx context.Context) bool {
 		n.mu.Unlock()
 	}()
 	return true
+}
+
+// diagnose writes what each published port and each container says right now,
+// for a failure that needs explaining after the fact.
+func (n *nemesis) diagnose(ctx context.Context) {
+	for _, st := range n.cl.statuses(ctx, time.Second) {
+		n.log.logf("  DIAG   port %d: node %d %s term %d leader %d length %d", 8000+st.node.id, st.Id, st.State, st.Term, st.Leader, st.Length)
+	}
+	if out, err := docker(ctx, "ps", "-a", "--filter", "name="+n.cl.project+"-", "--format", "{{.Names}} {{.Status}}"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			n.log.logf("  DIAG   %s", line)
+		}
+	}
 }
 
 func (n *nemesis) pauseEpisode(ctx context.Context, t *target, hold time.Duration, why string) {

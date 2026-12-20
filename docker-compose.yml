@@ -9,6 +9,13 @@
 # forwarding a published port to an address that a restarted container no
 # longer had, so the host port of one node reached another.
 #
+# Every node has a fixed address on both networks, and the driver reattaches a
+# node with the same address. Without that, Docker hands a freed address to
+# whichever node reconnects next, and Docker Desktop kept forwarding a node's
+# published port to the old address: the host port of one node then answered as
+# another until the container restarted. The two address-change bugs this found
+# in chainlogd are in BUGS.md.
+#
 # Data lives in named volumes, not bind mounts, so fsync goes to the Linux VM's
 # disk and not through a macOS file-sharing layer.
 name: chainlog
@@ -36,6 +43,7 @@ services:
     networks:
       peer:
         aliases: [peer1]
+        ipv4_address: 172.29.0.11
       client:
         gw_priority: 10
         ipv4_address: 172.28.0.11
@@ -56,6 +64,7 @@ services:
     networks:
       peer:
         aliases: [peer2]
+        ipv4_address: 172.29.0.12
       client:
         gw_priority: 10
         ipv4_address: 172.28.0.12
@@ -76,6 +85,7 @@ services:
     networks:
       peer:
         aliases: [peer3]
+        ipv4_address: 172.29.0.13
       client:
         gw_priority: 10
         ipv4_address: 172.28.0.13
@@ -96,6 +106,7 @@ services:
     networks:
       peer:
         aliases: [peer4]
+        ipv4_address: 172.29.0.14
       client:
         gw_priority: 10
         ipv4_address: 172.28.0.14
@@ -116,12 +127,16 @@ services:
     networks:
       peer:
         aliases: [peer5]
+        ipv4_address: 172.29.0.15
       client:
         gw_priority: 10
         ipv4_address: 172.28.0.15
 
 networks:
-  peer: {}
+  peer:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
   client:
     ipam:
       config:

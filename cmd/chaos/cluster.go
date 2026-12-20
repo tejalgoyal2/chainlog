@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,6 +36,13 @@ type cluster struct {
 	// published port belongs to. Any is a failed run: the driver would be
 	// talking to a different node than it thinks.
 	mismatches atomic.Int64
+	// netMu serializes docker network connect and disconnect. Docker Desktop
+	// (Docker 29) forwarded a node's published port to another node after two
+	// of them overlapped, and kept doing so until a restart: the host port of
+	// one node answered as another for the rest of the run.
+	netMu sync.Mutex
+	// note records an event in the run's log; set by main.
+	note func(format string, args ...any)
 }
 
 func newCluster(project string, size int) (*cluster, error) {
@@ -98,7 +106,9 @@ func (c *cluster) statuses(ctx context.Context, timeout time.Duration) []nodeSta
 			defer cancel()
 			r, err := n.client.Status(sctx, &pb.StatusRequest{})
 			if err == nil && r.Id != uint64(n.id) {
-				c.mismatches.Add(1)
+				if c.mismatches.Add(1) <= 20 && c.note != nil {
+					c.note("PORT MISMATCH port %d answered as node %d", 8000+n.id, r.Id)
+				}
 				err = fmt.Errorf("port %d answered as node %d", 8000+n.id, r.Id)
 			}
 			ch <- res{nodeStatus{n, r}, err}
@@ -156,6 +166,8 @@ func (c *cluster) unpause(ctx context.Context, n *target) error {
 // isolate takes the node off the peer network. Its published client port keeps
 // working, because that sits on the client network.
 func (c *cluster) isolate(ctx context.Context, n *target) error {
+	c.netMu.Lock()
+	defer c.netMu.Unlock()
 	_, err := docker(ctx, "network", "disconnect", c.peerNetwork(), n.container)
 	return err
 }
@@ -163,7 +175,14 @@ func (c *cluster) isolate(ctx context.Context, n *target) error {
 // rejoin puts the node back on the peer network under its peer alias, which
 // peers use to find it.
 func (c *cluster) rejoin(ctx context.Context, n *target) error {
-	_, err := docker(ctx, "network", "connect", "--alias", fmt.Sprintf("peer%d", n.id), c.peerNetwork(), n.container)
+	c.netMu.Lock()
+	defer c.netMu.Unlock()
+	return c.connectPeer(ctx, n)
+}
+
+// connectPeer is rejoin for a caller that holds netMu.
+func (c *cluster) connectPeer(ctx context.Context, n *target) error {
+	_, err := docker(ctx, "network", "connect", "--alias", fmt.Sprintf("peer%d", n.id), "--ip", fmt.Sprintf("172.29.0.1%d", n.id), c.peerNetwork(), n.container)
 	if err != nil && strings.Contains(err.Error(), "already exists") {
 		return nil
 	}
@@ -177,17 +196,19 @@ func (c *cluster) splitNetwork(seq int) string { return fmt.Sprintf("%s_split%d"
 // split moves the minority nodes onto their own network and off the peer
 // network. Creating the network is part of the fault, so heal removes it.
 func (c *cluster) split(ctx context.Context, seq int, minority []*target) error {
+	c.netMu.Lock()
+	defer c.netMu.Unlock()
 	net := c.splitNetwork(seq)
-	if _, err := docker(ctx, "network", "create", net); err != nil {
+	if _, err := docker(ctx, "network", "create", "--subnet", fmt.Sprintf("172.30.%d.0/24", seq), net); err != nil {
 		return err
 	}
 	for _, n := range minority {
-		if _, err := docker(ctx, "network", "connect", "--alias", fmt.Sprintf("peer%d", n.id), net, n.container); err != nil {
+		if _, err := docker(ctx, "network", "connect", "--alias", fmt.Sprintf("peer%d", n.id), "--ip", fmt.Sprintf("172.30.%d.1%d", seq, n.id), net, n.container); err != nil {
 			return err
 		}
 	}
 	for _, n := range minority {
-		if err := c.isolate(ctx, n); err != nil {
+		if _, err := docker(ctx, "network", "disconnect", c.peerNetwork(), n.container); err != nil {
 			return err
 		}
 	}
@@ -197,10 +218,12 @@ func (c *cluster) split(ctx context.Context, seq int, minority []*target) error 
 // unsplit moves the minority back to the peer network and removes the split
 // network.
 func (c *cluster) unsplit(ctx context.Context, seq int, minority []*target) error {
+	c.netMu.Lock()
+	defer c.netMu.Unlock()
 	net := c.splitNetwork(seq)
 	var errs []error
 	for _, n := range minority {
-		errs = append(errs, c.rejoin(ctx, n))
+		errs = append(errs, c.connectPeer(ctx, n))
 	}
 	for _, n := range minority {
 		_, err := docker(ctx, "network", "disconnect", net, n.container)
@@ -208,6 +231,20 @@ func (c *cluster) unsplit(ctx context.Context, seq int, minority []*target) erro
 	}
 	_, err := docker(ctx, "network", "rm", net)
 	return errors.Join(append(errs, err)...)
+}
+
+// removeSplitNetworks deletes split networks a crashed run left behind.
+func (c *cluster) removeSplitNetworks(ctx context.Context) {
+	out, err := docker(ctx, "network", "ls", "--filter", "name="+c.project+"_split", "--format", "{{.Name}}")
+	if err != nil {
+		return
+	}
+	for _, net := range strings.Fields(out) {
+		for _, n := range c.nodes {
+			docker(ctx, "network", "disconnect", net, n.container) //nolint:errcheck // not connected is fine
+		}
+		docker(ctx, "network", "rm", net) //nolint:errcheck
+	}
 }
 
 // healAll undoes every fault this driver can inject: unpauses and starts every
@@ -218,14 +255,7 @@ func (c *cluster) healAll(ctx context.Context) {
 		docker(ctx, "unpause", n.container) //nolint:errcheck // not paused is fine
 		docker(ctx, "start", n.container)   //nolint:errcheck // already running is fine
 	}
-	if out, err := docker(ctx, "network", "ls", "--filter", "name="+c.project+"_split", "--format", "{{.Name}}"); err == nil {
-		for _, net := range strings.Fields(out) {
-			for _, n := range c.nodes {
-				docker(ctx, "network", "disconnect", net, n.container) //nolint:errcheck
-			}
-			docker(ctx, "network", "rm", net) //nolint:errcheck
-		}
-	}
+	c.removeSplitNetworks(ctx)
 	for _, n := range c.nodes {
 		c.rejoin(ctx, n) //nolint:errcheck // already connected is fine
 	}

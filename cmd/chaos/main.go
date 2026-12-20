@@ -63,6 +63,10 @@ func run() error {
 
 	if *up {
 		fmt.Println("starting a fresh cluster")
+		if tmp, err := newCluster(*project, 5); err == nil {
+			tmp.removeSplitNetworks(root) // left by a run that was killed
+			tmp.close()
+		}
 		docker(root, "compose", "-p", *project, "down", "-v") //nolint:errcheck // nothing to remove is fine
 		if o, err := docker(root, "compose", "-p", *project, "up", "-d", "--build"); err != nil {
 			return fmt.Errorf("compose up: %w\n%s", err, o)
@@ -97,6 +101,7 @@ func run() error {
 	clk := clock{t0: time.Now()}
 	flog := &faultLog{f: ff, clk: clk}
 	fo := newFailoverProbe(cl, clk)
+	cl.note = flog.logf
 	fmt.Printf("seed %d, %d clients, %v, output in %s\n", *seed, *clients, *duration, runDir)
 
 	// Workers.
@@ -195,9 +200,7 @@ func run() error {
 	if err != nil {
 		res.problem("reading the logs: %v", err)
 	}
-	if n := cl.mismatches.Load(); n > 0 {
-		res.problem("%d Status answers came from a different node than the port belongs to", n)
-	}
+	res.portMismatches = int(cl.mismatches.Load())
 	var ws []windowOps
 	if c != nil {
 		checkAcks(c, clientIDs, ids, workers, fo, res)

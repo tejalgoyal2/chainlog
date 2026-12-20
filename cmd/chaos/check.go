@@ -40,6 +40,7 @@ type result struct {
 	fullChecked       bool
 	fullResult        porcupine.CheckResult
 	pendingOps        int
+	portMismatches    int // Status answers from a node other than the port's own: Docker, not chainlog
 	failedWindowFiles []string
 }
 
