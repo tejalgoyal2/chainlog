@@ -1,7 +1,6 @@
 package sim
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 
 	"github.com/tejalgoyal2/chainlog/raft"
@@ -106,17 +105,6 @@ type proposal struct {
 type pendingRead struct {
 	req   int
 	index uint64 // the read index; 0 until the node confirms leadership
-}
-
-// chainDigest extends the digest of a command prefix by one command id. The
-// sequential model in linearize.go uses the same function, so a read that saw
-// the right commands in the right order, and only those, returns the digest the
-// model expects.
-func chainDigest(prev raft.Hash, cmd uint64) raft.Hash {
-	var b [32 + 8]byte
-	copy(b[:], prev[:])
-	binary.BigEndian.PutUint64(b[32:], cmd)
-	return sha256.Sum256(b[:])
 }
 
 func (c *cluster) newCmd() uint64 {
