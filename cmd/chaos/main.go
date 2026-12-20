@@ -133,6 +133,13 @@ func run() error {
 		}
 	}()
 
+	// Terms.
+	tw := newTermWatcher(cl, 100*time.Millisecond)
+	twCtx, stopTW := context.WithCancel(context.Background())
+	var twg sync.WaitGroup
+	twg.Add(1)
+	go func() { defer twg.Done(); tw.run(twCtx) }()
+
 	// Faults.
 	nemCtx, stopNem := context.WithTimeout(root, *duration)
 	defer stopNem()
@@ -179,13 +186,19 @@ func run() error {
 	stopWork()
 	wwg.Wait()
 	fmt.Println("clients stopped; waiting for the nodes to agree")
+	stopTW()
+	twg.Wait()
 
 	cctx := context.Background()
-	res := &result{}
+	res := &result{logTerms: map[uint64]bool{}}
 	if err := converge(cctx, cl, *settle); err != nil {
 		res.problem("%v", err)
 	}
 	res.nodesAgree = len(res.problems) == 0
+
+	for _, st := range cl.statuses(cctx, 2*time.Second) {
+		res.finalTerm = max(res.finalTerm, st.Term)
+	}
 
 	for i, w := range workers {
 		for _, a := range w.anomaly {
@@ -217,7 +230,7 @@ func run() error {
 		}
 	}
 
-	sum := summarize(*seed, workDuration, workers, st, flog, fo, res, ws)
+	sum := summarize(*seed, workDuration, workers, st, flog, fo, tw, res, ws)
 	fmt.Print(sum.text())
 	js, _ := json.MarshalIndent(sum, "", "  ")
 	os.WriteFile(filepath.Join(runDir, "summary.json"), js, 0o644) //nolint:errcheck // best effort

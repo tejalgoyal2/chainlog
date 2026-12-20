@@ -43,17 +43,23 @@ type summary struct {
 	FailoverSamples  int      `json:"failover_samples"`
 	FailoverFailed   int      `json:"failover_without_success"`
 	FailoverP50ms    float64  `json:"failover_p50_ms"`
+	FailoverP90ms    float64  `json:"failover_p90_ms"`
 	FailoverP99ms    float64  `json:"failover_p99_ms"`
 	FailoverMaxms    float64  `json:"failover_max_ms"`
 	KillCmdP50ms     float64  `json:"docker_kill_command_p50_ms"`
 	FailoverAllMs    []int64  `json:"failover_all_ms"`
+	FirstTerm        uint64   `json:"first_term"`
+	FinalHighestTerm uint64   `json:"final_highest_term"`
+	MaxTermSeen      uint64   `json:"max_term_seen"`
+	LeaderTermsSeen  int      `json:"leader_terms_seen"`
+	LeaderTermsInLog int      `json:"leader_terms_in_log"`
 	Problems         []string `json:"problems"`
 	LinearizableText string   `json:"linearizability"`
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
-func summarize(seed uint64, dur time.Duration, workers []*worker, st *stats, fl *faultLog, fo *failoverProbe, res *result, ws []windowOps) summary {
+func summarize(seed uint64, dur time.Duration, workers []*worker, st *stats, fl *faultLog, fo *failoverProbe, tw *termWatcher, res *result, ws []windowOps) summary {
 	s := summary{Seed: seed, DurationSeconds: dur.Seconds()}
 	for _, w := range workers {
 		for _, o := range w.ops {
@@ -86,12 +92,15 @@ func summarize(seed uint64, dur time.Duration, workers []*worker, st *stats, fl 
 	fo.mu.Lock()
 	s.FailoverSamples, s.FailoverFailed = len(fo.samples), fo.failed
 	s.FailoverP50ms, s.FailoverP99ms = ms(percentile(fo.samples, 50)), ms(percentile(fo.samples, 99))
+	s.FailoverP90ms = ms(percentile(fo.samples, 90))
 	s.FailoverMaxms = ms(percentile(fo.samples, 100))
 	s.KillCmdP50ms = ms(percentile(fo.cmdTook, 50))
 	for _, d := range fo.samples {
 		s.FailoverAllMs = append(s.FailoverAllMs, d.Milliseconds())
 	}
 	fo.mu.Unlock()
+	s.FirstTerm, s.MaxTermSeen, s.LeaderTermsSeen = tw.snapshot()
+	s.FinalHighestTerm, s.LeaderTermsInLog = res.finalTerm, len(res.logTerms)
 	s.Problems = res.problems
 	switch {
 	case res.windowsIllegal > 0 || (res.fullChecked && res.fullResult == porcupine.Illegal):
@@ -134,9 +143,11 @@ func (s summary) text() string {
 	row("linearizability", s.LinearizableText)
 	row("failover samples", fmt.Sprintf("%d (%d without a successful append)", s.FailoverSamples, s.FailoverFailed))
 	if s.FailoverSamples > 0 {
-		row("failover p50 / p99 / max", fmt.Sprintf("%.0f ms / %.0f ms / %.0f ms", s.FailoverP50ms, s.FailoverP99ms, s.FailoverMaxms))
+		row("failover p50 / p90 / p99 / max", fmt.Sprintf("%.0f / %.0f / %.0f / %.0f ms", s.FailoverP50ms, s.FailoverP90ms, s.FailoverP99ms, s.FailoverMaxms))
 		row("  of which docker kill took (p50)", fmt.Sprintf("%.0f ms", s.KillCmdP50ms))
 	}
+	row("term at first poll / highest at end", fmt.Sprintf("%d / %d (highest seen during the run: %d)", s.FirstTerm, s.FinalHighestTerm, s.MaxTermSeen))
+	row("terms that had a leader", fmt.Sprintf("%d in the final log, %d seen by polling every 100 ms", s.LeaderTermsInLog, s.LeaderTermsSeen))
 	if len(s.Problems) > 0 {
 		fmt.Fprintln(&b, "  problems:")
 		for _, p := range s.Problems {

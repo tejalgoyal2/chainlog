@@ -55,6 +55,8 @@ type Stats struct {
 	Crashes         int
 	LeaderElections int
 	MaxTerm         uint64
+	Campaigns       int // times a node became a candidate, which is each time a node raised its own term
+	NeedlessDeposed int // a leader stopped leading while it could reach a majority and no leader of a newer term existed
 	CommandsSent    int // append attempts, including retries
 	CommandsAcked   int // commands applied somewhere
 	Ops             int // client operations in the history
@@ -113,7 +115,9 @@ type simNode struct {
 
 	lastCommit uint64
 	isLeader   bool
-	votedAt    Time // when this node last granted a vote
+	leaderTerm uint64 // the term this node last became leader in
+	candTerm   uint64 // the last term this node was observed campaigning in
+	votedAt    Time   // when this node last granted a vote
 }
 
 type cmdState struct{ submitted, acked bool }
@@ -427,17 +431,45 @@ func (c *cluster) observe(i int) {
 		return
 	}
 	if st.State == raft.Leader && !n.isLeader {
-		n.isLeader = true
+		n.isLeader, n.leaderTerm = true, st.Term
 		c.stats.LeaderElections++
 		c.tr.printf(c.now, "leader n%d term=%d", n.id, st.Term)
 		c.failV(c.chk.observeLeader(n.id, st.Term, n.log))
 	} else if st.State != raft.Leader {
+		if n.isLeader {
+			c.leaderLost(i)
+		}
 		n.isLeader = false
 		c.failUnconfirmedReads(i)
+	}
+	if st.State == raft.Candidate && st.Term != n.candTerm {
+		n.candTerm = st.Term
+		c.stats.Campaigns++
 	}
 	if st.Commit > n.lastCommit {
 		c.failV(c.chk.observeCommit(n.id, st.Term, n.lastCommit+1, st.Commit, n.log, c.leaders()))
 		n.lastCommit = st.Commit
+	}
+}
+
+// leaderLost counts a leader that stopped leading although it could still reach
+// a majority of the cluster and no node led in a newer term: a healthy leader
+// pushed out, which is what a rejoining node with an inflated term does. "Could
+// reach" means the links in both directions are open to enough live nodes; it
+// does not look at message drops or delays.
+func (c *cluster) leaderLost(i int) {
+	n := c.nodes[i]
+	reach := 1
+	for j, p := range c.nodes {
+		if j != i && p.up && !c.net.blocked[i][j] && !c.net.blocked[j][i] {
+			reach++
+		}
+		if j != i && p.up && p.isLeader && p.node.Status().Term > n.leaderTerm {
+			return
+		}
+	}
+	if reach >= len(c.nodes)/2+1 {
+		c.stats.NeedlessDeposed++
 	}
 }
 

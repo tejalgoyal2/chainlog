@@ -40,7 +40,9 @@ type result struct {
 	fullChecked       bool
 	fullResult        porcupine.CheckResult
 	pendingOps        int
-	portMismatches    int // Status answers from a node other than the port's own: Docker, not chainlog
+	portMismatches    int             // Status answers from a node other than the port's own: Docker, not chainlog
+	logTerms          map[uint64]bool // the terms of the entries in the final log
+	finalTerm         uint64          // the highest term any node reports after the run
 	failedWindowFiles []string
 }
 
@@ -93,6 +95,9 @@ func converge(ctx context.Context, cl *cluster, limit time.Duration) error {
 // owns it; ids not in it (the failover probe) are applied but not part of the
 // history.
 func readLogs(ctx context.Context, cl *cluster, clients map[uint64]int, res *result) (*canon, error) {
+	if res.logTerms == nil {
+		res.logTerms = map[uint64]bool{}
+	}
 	c := &canon{digest: []raft.Hash{{}}, first: map[seqKey]uint64{}}
 	session := map[uint64]uint64{} // client id -> latest seq applied, as the state machine tracks it
 	var extra uint64
@@ -141,6 +146,7 @@ func readLogs(ctx context.Context, cl *cluster, clients map[uint64]int, res *res
 			}
 		}
 		for _, e := range pages[0] {
+			res.logTerms[e.Term] = true
 			if e.Index != uint64(len(c.hashAt))+1 {
 				return nil, fmt.Errorf("node 1 skipped from index %d to %d", len(c.hashAt), e.Index)
 			}
