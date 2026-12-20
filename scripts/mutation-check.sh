@@ -67,4 +67,17 @@ mutant "leader serves reads without the quorum confirmation" raft/node.go \
 mutant "stale AppendEntries rejections move nextIndex forward" raft/node.go \
   's/\tif next >= n\.next\[p\] \{\n\t\treturn \/\/ stale or duplicate rejection: we already moved past it\n\t\}//'
 
+mutant "pre-vote raises the receiver's term" raft/node.go \
+  's/(resp := Message\{Type: MsgPreVoteResp, To: m\.From, Term: n\.term\}\n)/$1\tif m.Term > n.term {\n\t\tn.term = m.Term\n\t}\n/'
+mutant "pre-vote ignores whether the candidate's log is up to date" raft/node.go \
+  's/if m\.Term > n\.term && n\.logUpToDate\(m\) && !n\.heardFromLeader\(\) \{/if m.Term > n.term \&\& !n.heardFromLeader() {/'
+mutant "pre-vote granted although a leader was heard from lately" raft/node.go \
+  's/if m\.Term > n\.term && n\.logUpToDate\(m\) && !n\.heardFromLeader\(\) \{/if m.Term > n.term \&\& n.logUpToDate(m) {/'
+mutant "one pre-vote is enough to start the election" raft/node.go \
+  's/if granted >= n\.quorum\(\) \{\n\t\tn\.startElection\(\)/if granted >= 2 {\n\t\tn.startElection()/'
+mutant "CheckQuorum never steps the leader down" raft/node.go \
+  's/if n\.cfg\.CheckQuorum && !n\.heardFromQuorum\(\) \{/if false {/'
+mutant "CheckQuorum followers still adopt a higher term from a vote request" raft/node.go \
+  's/if m\.Type == MsgVote && n\.cfg\.CheckQuorum && n\.heardFromLeader\(\) \{/if false {/'
+
 exit $survived
