@@ -24,6 +24,7 @@ const (
 	evRequest                   // a client request reaches a node
 	evReply                     // a node's answer reaches a client
 	evTimeout                   // a client gives up waiting for an answer
+	evSettle                    // a node finishes a batch of client proposals
 )
 
 // event is one scheduled occurrence. Events with equal time run in the order

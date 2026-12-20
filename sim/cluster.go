@@ -50,6 +50,7 @@ type Stats struct {
 	DroppedPartiton int
 	DroppedNodeDown int
 	Duplicated      int
+	BatchedReadies  int // Readies in which a leader saved two or more entries at once
 	Partitions      int
 	Crashes         int
 	LeaderElections int
@@ -131,6 +132,7 @@ type cluster struct {
 
 	chaosRng  *Rand
 	clientRng *Rand
+	batchRng  *Rand // decides which proposals wait for company; its own stream so the others are unchanged
 
 	cmds    []cmdState // cmds[id-1]
 	clients []client
@@ -158,6 +160,7 @@ func Run(cfg Config) (res Result) {
 		tr:        newTracer(cfg.Trace),
 		chaosRng:  Stream(cfg.Seed, "chaos", 0),
 		clientRng: Stream(cfg.Seed, "client", 0),
+		batchRng:  Stream(cfg.Seed, "batch", 0),
 		net:       newNetwork(cfg.Nodes, Stream(cfg.Seed, "net", 0)),
 	}
 	defer func() {
@@ -285,6 +288,10 @@ func (c *cluster) loop() {
 			c.onReply(ev.req, ev.rep)
 		case evTimeout:
 			c.onTimeout(ev.req)
+		case evSettle:
+			if n := c.nodes[ev.node]; n.up && n.epoch == ev.epoch {
+				c.settle(ev.node)
+			}
 		case evChaos:
 			c.onChaos()
 		case evCrash:
@@ -375,6 +382,9 @@ func (c *cluster) settle(i int) {
 				return
 			}
 			n.log = append(n.log[:persistFrom-1], rd.Entries...)
+			if len(rd.Entries) > 1 && n.node.Status().State == raft.Leader {
+				c.stats.BatchedReadies++
+			}
 			c.failV(c.chk.observeAppend(i, c.diskLogs(), persistFrom))
 		}
 		c.tr.printf(c.now, "ready n%d term=%d vote=%d persist-from=%d out=%d apply=%d",

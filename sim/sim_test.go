@@ -119,6 +119,7 @@ func sweep(t *testing.T, nodes int) {
 		tot.DroppedPartiton += r.Stats.DroppedPartiton
 		tot.DroppedNodeDown += r.Stats.DroppedNodeDown
 		tot.Duplicated += r.Stats.Duplicated
+		tot.BatchedReadies += r.Stats.BatchedReadies
 		tot.Partitions += r.Stats.Partitions
 		tot.Crashes += r.Stats.Crashes
 		tot.LeaderElections += r.Stats.LeaderElections
@@ -133,10 +134,10 @@ func sweep(t *testing.T, nodes int) {
 			}
 		}
 	}
-	t.Logf("%d nodes: %d seeds, %d failed, %v | %d events, %d msgs (%d dropped, %d partitioned, %d to crashed nodes, %d duplicated), %d partitions, %d crashes, %d elections, %d/%d commands acked, %d log entries committed",
+	t.Logf("%d nodes: %d seeds, %d failed, %v | %d events, %d msgs (%d dropped, %d partitioned, %d to crashed nodes, %d duplicated), %d partitions, %d crashes, %d elections, %d/%d commands acked, %d log entries committed, %d leader saves of 2+ entries",
 		nodes, seeds, failed, time.Since(start).Round(time.Millisecond), tot.Events, tot.MessagesSent,
 		tot.DroppedRandom, tot.DroppedPartiton, tot.DroppedNodeDown, tot.Duplicated,
-		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength)
+		tot.Partitions, tot.Crashes, tot.LeaderElections, tot.CommandsAcked, tot.CommandsSent, tot.LogLength, tot.BatchedReadies)
 	t.Log(ls.String(nodes))
 	// A history with many unresolved appends can defeat the search. That is
 	// inconclusive, not a pass and not a failure, but if it becomes common the
@@ -263,8 +264,8 @@ func TestGoldenTraces(t *testing.T) {
 		nodes int
 		hash  string
 	}{
-		{1, 3, "12c122970c9bfb912d8d6c7d853f7936951e3012fc802d98825589f0ddab6d53"},
-		{1, 5, "fc7e90cd301bc8d167959101b10acf51d9bf10864640a8bcb6400c21a3c43973"},
+		{1, 3, "e4a36b402a0afcbad33638757a005e9a840934ff8b0e1f850bf5ccb0c4de900b"},
+		{1, 5, "8dfb9385de370fada97ffa44fb0d1e4ac922305b8178f905087e402cc5713675"},
 	}
 	for _, g := range golden {
 		r := Run(Config{Seed: g.seed, Nodes: g.nodes})
@@ -280,11 +281,25 @@ func TestGoldenTraces(t *testing.T) {
 // A node whose persisted log was altered must refuse to come back up on it,
 // and the refusal must point at the altered entry.
 func TestTamperedDiskIsRefusedOnRestart(t *testing.T) {
-	r := Run(Config{Seed: 7, Nodes: 3, TamperAt: 10_000, TamperNode: 2})
-	if r.Violation == nil || r.Violation.Invariant != InvHashChain {
-		t.Fatalf("want a hash-chain violation, got %v", r.Violation)
+	// Either the periodic full check of every disk log or the restart refusal
+	// sees the tampering first, depending on where a run's events fall. Both
+	// must name the node and the first bad index, and across seeds the
+	// restart refusal itself must be exercised.
+	refused := 0
+	for seed := uint64(1); seed <= 20; seed++ {
+		r := Run(Config{Seed: seed, Nodes: 3, TamperAt: 10_000, TamperNode: 2})
+		if r.Violation == nil || r.Violation.Invariant != InvHashChain {
+			t.Fatalf("seed %d: want a hash-chain violation, got %v", seed, r.Violation)
+		}
+		d := r.Violation.Detail
+		if !strings.Contains(d, "node 2") || !strings.Contains(d, "broken at index") {
+			t.Fatalf("seed %d: detail does not name the node and index: %s", seed, d)
+		}
+		if strings.Contains(d, "refused to restart") {
+			refused++
+		}
 	}
-	if !strings.Contains(r.Violation.Detail, "node 2 refused to restart") || !strings.Contains(r.Violation.Detail, "broken at index") {
-		t.Fatalf("detail does not name the node and index: %s", r.Violation.Detail)
+	if refused == 0 {
+		t.Fatal("no run reached the restart refusal")
 	}
 }

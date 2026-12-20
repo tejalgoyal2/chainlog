@@ -168,6 +168,10 @@ func kindName(k OpKind) string {
 	return "read"
 }
 
+// batchPM is the chance, in permille, that a leader holds a proposal back to
+// batch it with the ones that follow.
+const batchPM = 300
+
 // onRequest runs when a client request reaches its node.
 func (c *cluster) onRequest(id int) {
 	r := &c.reqs[id]
@@ -185,6 +189,14 @@ func (c *cluster) onRequest(id int) {
 		}
 		n.props = append(n.props, proposal{req: id, index: idx, term: term})
 		c.maybeCrashSoon(r.node, c.crashOnProposePM, 15, 0)
+		if c.batchRng.Chance(batchPM) {
+			// Hold the proposal back a moment, as a host does while it drains
+			// its queue. Requests that reach the node meanwhile are proposed
+			// before the next Ready, so raft sends one AppendEntries per peer
+			// for all of them. A crash in the window loses them unsaved.
+			c.push(event{at: c.now + Time(c.batchRng.Range(1, 20)), kind: evSettle, node: r.node, epoch: n.epoch})
+			return
+		}
 	case OpRead:
 		if err := n.node.ReadIndex(readCtx(id)); err != nil {
 			c.answer(id, reply{leader: int(n.node.Status().Leader)})
