@@ -1,17 +1,17 @@
 # chainlog
 
 A Raft-replicated, tamper-evident, append-only audit log in Go, written from
-scratch and tested by **deterministic simulation**.
+scratch and tested by deterministic simulation.
 
-- **Raft** from the paper (Ongaro & Ousterhout, extended version, Figure 2):
+- Raft from the paper (Ongaro & Ousterhout, extended version, Figure 2):
   leader election, log replication, the current-term commit rule, persistent
   state, and the conflict-index optimisation for fast log backtracking.
-- **Hash-chained log.** Each entry stores `prevHash`, and
+- A hash-chained log. Each entry stores `prevHash`, and
   `hash = SHA-256(prevHash || term || index || payload)`. Followers refuse
   entries whose chain does not verify, a node refuses to restart on a log that
   does not verify, and `raft.Verify` returns the first index where a log stops
   verifying.
-- **Deterministic simulation testing**, the approach used by FoundationDB and
+- Deterministic simulation testing, the approach used by FoundationDB and
   TigerBeetle. One seed fixes every fault and every scheduling decision, and any
   failure replays exactly.
 - Standard library only. No dependencies.
@@ -121,7 +121,7 @@ crashes and 466,000 leader elections. Clients had 7.2 million commands
 acknowledged as committed, and every one of them was found on every node after
 healing.
 
-A green run only means something if the simulator can go red, so
+A green run only means something if the simulator can go red. So
 `scripts/mutation-check.sh` plants known Raft mistakes and checks which suites
 notice (1,000 seeds per cluster size):
 
@@ -165,21 +165,21 @@ scripts/mutation-check.sh
 
 ## Scope
 
-**In.** Leader election, log replication, the commit rule, persistence of term,
+In: Leader election, log replication, the commit rule, persistence of term,
 vote and log, the conflict-index optimisation, the hash chain, the simulator and
 its checkers.
 
-**Out for now.**
+Out for now:
 
-- **Snapshots and log compaction.** The whole log is kept and replayed after a
+- Snapshots and log compaction. The whole log is kept and replayed after a
   restart. The log is indexed without an offset today; snapshots will add one.
-- **Membership changes.** The peer set is fixed at start.
-- **Pre-vote and leader leases.** A node coming back from a partition with an
+- Membership changes. The peer set is fixed at start.
+- Pre-vote and leader leases. A node coming back from a partition with an
   inflated term can force a healthy leader to step down. This costs availability,
   not safety, and the sweep exercises it constantly.
 - A real disk. The simulator's "disk" is a slice that survives crashes.
 
-**Known limits of the hash chain.** It detects edits, reordering and a spliced
+Limits of the hash chain: It detects edits, reordering and a spliced
 entry, and the first index it reports is the first record that is provably
 inconsistent. If an attacker edits an entry and recomputes its hash, the break
 shows at the next entry. Cutting entries off the *end* of a log cannot be seen

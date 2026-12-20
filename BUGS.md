@@ -7,33 +7,33 @@ same seed passes.
 
 ## 1. Nodes started as one-node clusters (seed 42, 5 nodes)
 
-**Symptom.** `Leader Completeness violated at t=1451: leader 3 of term 10 lacks
+Symptom: `Leader Completeness violated at t=1451: leader 3 of term 10 lacks
 index 1, committed in term 1`. In the trace, node 1 became leader of term 1 at
 t=140 with no vote request answered, and went on to "commit" six entries while
 the other four nodes still had empty logs.
 
-**Root cause.** A bug in the simulator's bootstrap, not in the Raft core. The
+Root cause: A bug in the simulator's bootstrap, not in the Raft core. The
 cluster built each raft node while still appending the node slots to its list,
 and derived the peer list from that list's current length. Node 1 therefore saw
 the peer set `{1}`, was a quorum of one, elected itself on its first timeout and
 committed alone. When the rest of the cluster later elected a real leader, it
 had never seen those entries. The checker caught it as lost committed data.
 
-**Fix.** Create every node slot first, then start the nodes (`boot` in
+Fix: Create every node slot first, then start the nodes (`boot` in
 `sim/cluster.go`).
 
-**Lesson.** `raft.New` accepts a one-node cluster as valid, so a miswired peer
+Lesson: `raft.New` accepts a one-node cluster as valid, so a miswired peer
 list is silent. A membership-aware host would validate the peer list against its
 configuration; that lands with membership changes.
 
 ## 2. The fault model could not reach a lost-vote bug (found by mutation analysis)
 
-**Symptom.** `scripts/mutation-check.sh` plants known Raft mistakes into a copy of
+Symptom: `scripts/mutation-check.sh` plants known Raft mistakes into a copy of
 the code. The mutant "votedFor is not persisted" survived 3000 seeds per cluster
 size, although it is a textbook safety bug: a node that votes, crashes and
 restarts can vote again in the same term, so two candidates both win.
 
-**Root cause.** A weakness in the simulator, not in the Raft core. Crashes landed
+Root cause: A weakness in the simulator, not in the Raft core. Crashes landed
 at uniformly random moments. The bug only shows if a node is killed within
 milliseconds of granting a vote and is back before a competing candidate's
 request arrives, a window that uniform crashes almost never hit (3 double votes
@@ -41,7 +41,7 @@ in 300 seeds, none of which produced two leaders). The first attempt at aiming
 crashes at voters read the persisted vote, which the mutant never wrote, so the
 mutant switched the aiming off.
 
-**Fix.** Two targeted crash points driven by the seeded chaos schedule:
+Fix: Two targeted crash points driven by the seeded chaos schedule:
 crash-on-vote (the node dies 0-2 ms after sending a granted vote and is back
 within 10 ms) and crash-on-propose (a leader dies right after accepting a
 command). The vote is detected from the outgoing message, so the aim does not
