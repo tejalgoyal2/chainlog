@@ -584,9 +584,10 @@ effects land, because the processes and the kernel are real, so a seed repeats
 the schedule and not the run. A run leaves `chaos-out/<time>-seed<n>/` with
 `faults.log` and `summary.json`; a failing run also gets `history.jsonl` and
 Porcupine's HTML view. `.github/workflows/chaos.yml` runs a 3-minute version on
-GitHub's Ubuntu runners by hand (`workflow_dispatch` only). I have not run it:
-it needs the repository to be on GitHub, and `actionlint` was not available
-here, so it has only been parsed as YAML.
+GitHub's Ubuntu runners by hand (`workflow_dispatch` only). Its first run
+([2026-12-20](https://github.com/tejalgoyal2/chainlog/actions/runs/50663559405))
+passed: 159,868 operations, 20 kills (3 of them the leader), 0 lost writes, 0
+applied twice, and 106 of 106 windows linearizable.
 
 ### Faults
 
