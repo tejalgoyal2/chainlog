@@ -64,6 +64,45 @@ before taking a `Ready` therefore pays one disk write and one message per peer
 for all of them. That is the whole batching mechanism in the core, and the
 node's loop (below) is what feeds it.
 
+### Pre-vote and CheckQuorum
+
+Two options on `raft.Config`, both on in `chainlogd` (`--pre-vote` and
+`--check-quorum`, default true) and both off unless a host sets them. They
+exist for one failure: a node that is cut off from the cluster keeps timing
+out, keeps raising its term, and on rejoining forces the healthy leader to step
+down because its term is higher. That costs availability, not safety.
+
+Pre-vote (Raft dissertation, section 9.6). When a node's election timer fires it
+does not touch its term. It becomes a pre-candidate and asks every peer for a
+`PreVote` for term+1, carrying its last log index and term. A peer says yes only
+if that term is newer than its own, the asker's log is at least as up to date
+as its own, and it has not heard from a leader within the minimum election
+timeout (a leader counts as having heard from itself). Answering changes
+nothing in the peer: not its term, not its vote, not its election timer, and
+nothing is written to disk. A yes carries the term that was asked about and is
+never adopted; a no carries the peer's own term, which the pre-candidate adopts
+if it is newer. Only when a majority, itself included, has said yes does the
+node do what a candidate always did: raise its term, vote for itself and send
+`RequestVote`. A node that cannot reach a majority stays a pre-candidate at the
+term it had when it was cut off.
+
+CheckQuorum has two halves. A leader remembers the tick at which each peer last
+answered it, and at every tick steps down to follower, in the same term, if
+fewer than a majority counting itself have answered within `ElectionTick` ticks
+(the minimum election timeout, 300 ms in `chainlogd`). A new leader counts the
+voters that elected it as having just answered. The other half is for votes: a
+node that heard from a leader within `ElectionTick` ticks, and a leader, ignore
+a `RequestVote` for a higher term, with no reply and no change of term. Pre-vote
+already makes a node refuse in that situation; this half covers a cluster that
+runs without pre-vote, and a candidate that got through pre-vote and then lost
+the race with a leader that appeared in between. This core has no leadership
+transfer, so nothing needs to override the second half.
+
+A node does not stop answering `AppendEntries` from a leader whose term is
+older than its own. It replies with its term, so that a stale leader steps
+down. That rule was already there, and pre-vote and CheckQuorum need it: a node
+whose term really is ahead can only rejoin if the leader catches up to it.
+
 Because every input is an explicit call, a simulator can play the part of the
 network, the clock, the disk and the clients. The `sim` package does that with a
 single seeded PRNG and a virtual clock: time is a number that jumps to the next
@@ -301,7 +340,9 @@ through node 3 (a follower, which pointed at the new leader), restarted node 1
 from its directory, and `status` showed all three nodes at the same head with
 `verify` clean on each. `--tick`, `--election-ticks` and `--heartbeat-ticks` set
 the timing; the defaults are 10 ms, 30 and 3, so an election timeout is 300 to
-600 ms. A node listens on its own `--peers` entry; if that is a name whose
+600 ms. `--pre-vote` and `--check-quorum` (both default true; see the core
+above) switch the two election options; every node of a cluster should use the
+same values. A node listens on its own `--peers` entry; if that is a name whose
 address can change, `--peer-listen 0.0.0.0:7000` binds every address instead
 (BUGS.md, bug 3).
 
@@ -328,6 +369,16 @@ The last row exists because the core batches proposals. Without it the
 simulator took a `Ready` after every request and never ran the batched path.
 The sweep report counts "leader saves of 2+ entries": 50,274 across the sweeps
 below.
+
+Every sweep runs under two settings of the core: pre-vote and CheckQuorum both
+off, and both on, which is what `chainlogd` runs. `-modes` takes `off`,
+`prevote`, `checkquorum` and `on`, and defaults to `off,on`. Two counters in the
+run statistics are measurements, not invariants. A campaign is a node becoming
+a candidate, which raises its term. A needless step-down is a leader that
+stopped leading while the links to it and from it were open to a majority of the
+cluster and no node led in a newer term; it counts healthy leaders pushed out,
+and it does not look at message drops or delays, so a leader that lost
+its majority to drops can be counted.
 
 ### Invariants checked continuously
 
@@ -395,7 +446,9 @@ Details that affect what the check means:
 ```sh
 go build ./... && go vet ./... && go test -race ./...   # everything, with a 100-seed sweep
 
-go test ./sim -run TestSeeds -seeds=2000 -v     # 2000 seeds per cluster size
+go test ./sim -run TestSeeds -seeds=2000 -v     # 2000 seeds per cluster size, pre-vote and CheckQuorum off and on
+go test ./sim -run TestSeeds -seeds=2000 -modes=on -v    # one setting: off, prevote, checkquorum or on
+go test ./sim -run TestCompareModes -compare -seeds=10000 -seed-start=100000 -modes=off,prevote,checkquorum,on -v
 go test ./sim -run TestSeeds -seeds=10000 -seed-start=100000 -nodes=5 -v
 go test ./sim -run TestSeeds -seeds=2000 -lin-every=0     # invariants only, no Porcupine
 ```
@@ -405,8 +458,8 @@ and `-lin-timeout` sets the per-history limit. When a seed breaks an invariant
 the sweep prints the violation, the last events, and the command to replay it:
 
 ```sh
-go test ./sim -run TestReplay -seed=1234 -nodes=5 -v
-go test ./sim -run TestReplay -seed=1234 -nodes=5 -v -trace-out=trace.txt   # full trace
+go test ./sim -run TestReplay -seed=1234 -nodes=5 -modes=on -v
+go test ./sim -run TestReplay -seed=1234 -nodes=5 -modes=on -v -trace-out=trace.txt   # full trace
 ```
 
 The integration tests start three real nodes in one process over gRPC on
@@ -428,31 +481,43 @@ Sweeps run on 2026-12-20 on a 12-core Apple M4 Pro laptop, every fault on, all
 invariants checked after every step, and Porcupine checking the client history
 of every seed:
 
-| Sweep | Seeds | Porcupine | Wall time |
-| --- | --- | --- | --- |
-| 3 nodes, seeds 1-2000 | 2,000 | 0 illegal, 0 inconclusive | 3.5 s |
-| 5 nodes, seeds 1-2000 | 2,000 | 0 illegal, 0 inconclusive | 8.2 s |
-| 3 nodes, seeds 100000-109999 | 10,000 | 0 illegal, 1 inconclusive | 22 s |
-| 5 nodes, seeds 100000-109999 | 10,000 | 0 illegal, 1 inconclusive | 40 s |
+| Sweep | Pre-vote and CheckQuorum | Seeds | Porcupine | Wall time |
+| --- | --- | --- | --- | --- |
+| 3 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 3.6 s |
+| 3 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 3.6 s |
+| 5 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 8.2 s |
+| 5 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 8.6 s |
+| 3 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 1 inconclusive | 24 s |
+| 3 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 17 s |
+| 5 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 1 inconclusive | 41 s |
+| 5 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 41 s |
 
-All 24,000 runs passed every invariant. Porcupine checked 24,000 histories,
-about 10.7 million client operations, and found no violation. Two checks hit the
-10 second limit and are inconclusive: seed 105904 with 3 nodes (461 operations,
-12 pending appends) and seed 102435 with 5 nodes (500 operations, 16 pending
-appends). Histories average about 414 operations with 3 nodes and 477 with 5.
+All 48,000 runs (24,000 per setting) passed every invariant. Porcupine checked
+48,000 histories and found no violation: about 10.7 million client operations
+with the options off and 11.7 million with them on. Two checks hit the 10 second
+limit, both with the options off, and are inconclusive: seed 105904 with 3 nodes
+(461 operations, 12 pending appends) and seed 102435 with 5 nodes (500
+operations, 16 pending appends). With the options off, histories average about
+414 operations with 3 nodes and 477 with 5; with them on, 448 and 525.
 
-The runs together covered about 611 million simulated events and 281 million
-messages (13.7 million dropped at random, 51.5 million cut by partitions, 9.9
-million sent to a crashed node), with 445,502 injected partitions, 556,695 node
-crashes and 442,525 leader elections. Clients made 13.9 million append attempts;
-6.0 million commands were applied, and every acknowledged one was found on every
-node after healing.
+With the options off the runs covered about 611 million simulated events and 281
+million messages (13.7 million dropped at random, 51.5 million cut by
+partitions, 9.9 million sent to a crashed node), with 445,502 injected
+partitions, 556,695 node crashes and 442,525 leader elections. Clients made 13.9
+million append attempts; 6.0 million commands were applied, and every
+acknowledged one was found on every node after healing. With them on: about 631
+million events and 284 million messages (14.2 million dropped, 44.7 million cut
+by partitions, 10.0 million sent to a crashed node), 446,440 partitions, 460,196
+crashes and 388,891 leader elections, 15.3 million append attempts and 6.5
+million commands applied. The seeds are the same, but faults aimed at the leader or at a node that just
+voted land on different nodes once the two runs diverge, so the counts differ.
 
 A green run only means something if the simulator can go red. So
 `scripts/mutation-check.sh` plants known mistakes into a throwaway copy of the
 code and checks which suites notice (1,000 seeds per cluster size, run on
 2026-12-20). The sweep runs twice, once with the continuous invariants only and
-once with Porcupine added:
+once with Porcupine added, and each time under pre-vote and CheckQuorum off and
+on:
 
 | Planted bug | Table tests | Sweep, invariants only | Sweep, with Porcupine |
 | --- | --- | --- | --- |
@@ -465,17 +530,31 @@ once with Porcupine added:
 | Commit counts entries from older terms (Figure 8) | caught | survived | survived |
 | Stale rejections move `nextIndex` | caught | survived | survived |
 | Leader serves reads without the quorum confirmation | caught | survived | caught (seed 3, 3 nodes) |
+| Pre-vote raises the receiver's term | caught | caught (seed 1, liveness) | caught (same) |
+| Pre-vote ignores whether the candidate's log is up to date | caught | survived | survived |
+| Pre-vote granted although a leader was heard from lately | caught | survived | survived |
+| One pre-vote is enough to start the election | caught | survived | survived |
+| CheckQuorum never steps the leader down | caught | survived | survived |
+| CheckQuorum followers still adopt a higher term from a vote request | caught | survived | survived |
 
-The last row is what Porcupine adds. With the quorum round skipped, a leader in
+The row for reads is what Porcupine adds. With the quorum round skipped, a leader in
 a minority partition answers reads from its own stale state. Every Raft
 invariant still holds, because nothing about the log is wrong; only the answers
 are.
 
-Two mutants survive both sweeps and are caught only by table tests. The Figure 8
+Seven mutants survive both sweeps and are caught only by table tests. The Figure 8
 hazard needs an exact log that the sweep's new leaders mask by appending their
-no-op first, and stale rejections cost speed, not safety. The table tests are the
-primary defence for those rules, and the sweep is the primary defence for the
-interleavings. None of the nine mutants touches the batching change, so the
+no-op first, and stale rejections cost speed, not safety. The five pre-vote and
+CheckQuorum mutants that survive change who may campaign and when a leader gives
+up. A wrong answer there costs availability, and the sweep checks safety and
+that the cluster converges after the faults stop, which a node that campaigns
+too eagerly or a leader that steps down too late does not break. Pre-vote
+that ignores the log is still safe, because the real vote checks it. The
+needless step-down counter above is a measurement and not a check, so a sweep
+does not fail on it. The one pre-vote mutant the sweep caught raises the
+receiver's term without a vote. The table tests are the
+primary defence for these rules, and the sweep is the primary defence for the
+interleavings. None of the fifteen mutants touches the batching change, so the
 sweep's coverage of it comes from the held-back proposals and the invariants,
 not from a planted bug that I watched it catch.
 
@@ -488,6 +567,52 @@ never changes a node's address.
 
 `go build ./... && go vet ./... && go test -race ./...` passes: `integration`,
 `node`, `raft`, `sim`, `transport` and `wal` all report ok.
+
+### Pre-vote and CheckQuorum in the simulator
+
+The same 10,000 seeds (100000-109999) at each cluster size, run under all four
+settings, per run. A campaign is a node becoming a candidate; it is each time a
+node raised its own term. "Highest term" is the largest term any node reached.
+A needless step-down is defined above. Each cell is median / p99 / max over the
+10,000 runs. Command:
+`go test ./sim -run TestCompareModes -compare -seeds=10000 -seed-start=100000 -modes=off,prevote,checkquorum,on -v`.
+
+3 nodes:
+
+| Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
+| --- | --- | --- | --- | --- | --- |
+| both off | 134 / 189 / 227 | 224 / 366 / 474 | 15 / 27 / 38 | 3 / 12 / 21 | 9,290 |
+| pre-vote only | 16 / 32 / 52 | 16 / 34 / 53 | 12 / 23 / 32 | 0 / 2 / 3 | 2,256 |
+| CheckQuorum only | 151 / 197 / 218 | 276 / 406 / 492 | 17 / 27 / 35 | 3 / 8 / 14 | 9,198 |
+| both on | 20 / 37 / 65 | 20 / 38 / 67 | 15 / 26 / 36 | 1 / 6 / 11 | 5,172 |
+
+5 nodes:
+
+| Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
+| --- | --- | --- | --- | --- | --- |
+| both off | 140 / 198 / 234 | 267 / 465 / 603 | 21 / 35 / 45 | 6 / 19 / 32 | 9,908 |
+| pre-vote only | 22 / 47 / 69 | 23 / 50 / 78 | 14 / 29 / 38 | 0 / 2 / 5 | 1,866 |
+| CheckQuorum only | 156 / 205 / 223 | 318 / 508 / 750 | 20 / 32 / 42 | 4 / 10 / 16 | 9,868 |
+| both on | 26 / 51 / 75 | 29 / 56 / 78 | 17 / 31 / 40 | 1 / 5 / 9 | 5,405 |
+
+Medians for both on against both off: the highest term goes from 134 to 20 with
+3 nodes and from 140 to 26 with 5, campaigns from 224 to 20 and from 267 to 29,
+and needless step-downs from 3 to 1 and from 6 to 1. Fewer leaders are
+elected as well (15.8 to 15.4 on average with 3 nodes, 21.0 to 17.0 with 5), so
+the extra terms with the options off were elections that produced no leader.
+
+Pre-vote does nearly all of it. CheckQuorum alone does not lower the term: a
+candidate whose term is ignored by nodes with a leader never learns that term
+and keeps raising it, which is my reading of campaigns going up from 224 to 276.
+On top of pre-vote, CheckQuorum raises the needless step-downs from 0.25 to 1.0
+a run with 3 nodes (0.20 to 0.95 with 5) and the campaigns by 4 to 5 a run.
+The simulator's election timeout is 100 ms, with latency spikes of up to 400 ms
+and drop rates up to 30%, so a leader sometimes hears from fewer than a majority
+for 100 ms while every link is open, and CheckQuorum then ends its term.
+`chainlogd` uses 300 ms, so I expect the cost to be smaller there, but I did not
+measure that in the simulator. What CheckQuorum is for, a leader cut off from
+its majority stopping within an election timeout, is covered by a table test and
+a mutant, not by these counters.
 
 ## Measured results
 
@@ -522,6 +647,8 @@ Failover, from stopping the leader to the first successful append, 30 runs each:
 | --- | --- | --- | --- |
 | Before | 749 ms | 1.77 s | 320 ms |
 | After | 805 ms | 2.07 s | 311 ms |
+| After, pre-vote and CheckQuorum off, three more runs | 610, 702, 710 ms | 1.31, 2.36, 1.30 s | 305, 314, 313 ms |
+| After, pre-vote and CheckQuorum on, three runs | 444, 453, 431 ms | 0.61, 1.50, 0.63 s | 355, 323, 334 ms |
 
 What these show:
 
@@ -541,6 +668,10 @@ What these show:
   followers draw the same one now and then and split the vote; the next round
   costs another full timeout, which is where the p99 tail comes from. With 30
   runs the p99 is the single slowest run.
+- With pre-vote and CheckQuorum on, the in-process p50 was 431 to 453 ms in
+  three runs against 610 to 710 ms with them off in three, and the p99 was
+  lower in each pair. The Docker runs below show no change in the p50, and I did
+  not find out why it moves here.
 - None of this says what a real deployment would do: its nodes would have
   separate disks and a network between them.
 
@@ -723,20 +854,84 @@ What the table leaves out:
   bugs coming back, because the fixed addresses mean no node's address changes
   any more; `TestPeerFollowsNameToNewAddress` covers the transport fix.
 
+### Pre-vote and CheckQuorum on real processes
+
+Six runs of 5 minutes, three with the options off and three with them on, at
+seeds 101, 102 and 103, on 2026-12-20 on the same machine and Docker VM as the
+runs above (8 clients, half appends and half reads, 128-byte payloads). The off
+runs used a build from before the options were added to the core; with them off
+the core behaves as it did, which the golden trace of seed 1 pins. The on runs
+used the default `chainlogd`. A seed repeats the fault schedule and not the
+run, so the fault counts differ a little between a pair. The driver now also
+polls every node's status every 100 ms and reads the terms in the final log.
+
+| Setting | Seed | Operations | Appends acked | Kills (leader) | Pauses | Partitions | Majority losses | Lost writes | Applied twice | Windows ok |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| off | 101 | 630,709 | 315,281 | 28 (9) | 25 | 17 | 1 | 0 | 0 | 192 / 192 |
+| off | 102 | 530,968 | 265,395 | 23 (7) | 27 | 19 | 1 | 0 | 0 | 158 / 158 |
+| off | 103 | 509,185 | 254,884 | 34 (12) | 26 | 16 | 2 | 0 | 0 | 154 / 154 |
+| on | 101 | 746,826 | 373,422 | 29 (8) | 25 | 16 | 1 | 0 | 0 | 204 / 204 |
+| on | 102 | 833,583 | 416,674 | 24 (9) | 20 | 21 | 0 | 0 | 0 | 229 / 229 |
+| on | 103 | 633,660 | 317,095 | 36 (9) | 26 | 15 | 3 | 0 | 0 | 177 / 177 |
+
+| Setting | Seed | Highest term at the end | Terms with a leader in the final log | Failover samples | p50 | p90 | p99 | max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| off | 101 | 239 | 61 | 9 | 437 ms | 605 ms | 605 ms | 605 ms |
+| off | 102 | 220 | 67 | 7 | 463 ms | 1,918 ms | 1,918 ms | 1,918 ms |
+| off | 103 | 246 | 81 | 12 | 451 ms | 1,320 ms | 1,346 ms | 1,346 ms |
+| on | 101 | 39 | 38 | 8 | 383 ms | 1,427 ms | 1,427 ms | 1,427 ms |
+| on | 102 | 39 | 39 | 9 | 438 ms | 955 ms | 955 ms | 955 ms |
+| on | 103 | 53 | 53 | 9 | 422 ms | 1,318 ms | 1,318 ms | 1,318 ms |
+
+Every run had 0 lost acknowledged writes, 0 requests applied twice, `verify`
+clean on all five nodes, final logs equal on all five, and every window
+linearizable.
+
+- Terms. The highest term at the end was 220 to 246 with the options off and 39
+  to 53 with them on; the terms that had a leader went from 61 to 81 down to 38
+  to 53. With them off, 153 to 178 of each run's terms never had a leader (the
+  highest term minus the terms in the log, which counts only leaders that
+  committed something); with them on, 0 or 1. A term with no leader is an
+  election that failed or a node that raised its term alone, which is what the
+  options exist to stop. The count of leaders still follows the schedule: each
+  leader kill, long pause, isolation and split that takes the leader away needs
+  a new one.
+- Work done. The three on runs acknowledged 1,107,191 appends and the three off
+  runs 835,560. I did not isolate the cause. Fewer leaderless terms means fewer
+  stretches without a leader, which is the obvious reading, but the fault
+  timing differed between the runs, and the first off run overlapped with
+  builds and tests I was running on the same machine.
+- Failover is covered below. It did not change by an amount these samples can
+  show.
+- The driver's `leader_terms_seen` (polling) was 60, 66 and 78 with the options
+  off and 38, 39 and 53 with them on, against 61, 67 and 81 and 38, 39 and 53
+  in the logs. It misses a leader that lived less than one poll.
+
 ### Failover on real processes
 
 For each leader `SIGKILL`: the time from the start of the `docker kill` command
 to the first append acknowledged to a separate probe client. The signal lands
 somewhere inside the command, which takes a median of about 260 ms to return,
 so each sample overstates the true failover by up to that much. The election
-timeout is 300 to 600 ms (the defaults), and the nodes use no pre-vote.
+timeout is 300 to 600 ms (the defaults).
 
-| Samples | p50 | p90 | p99 | max | min | Over 1 s |
-| --- | --- | --- | --- | --- | --- | --- |
-| 51 (runs 3, 4 and 5) | 430 ms | 954 ms | 3,074 ms | 3,074 ms | 345 ms | 5 |
+| Pre-vote and CheckQuorum | Samples | p50 | p90 | p99 | max | min | Over 1 s |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| off, runs 3, 4 and 5 | 51 | 430 ms | 954 ms | 3,074 ms | 3,074 ms | 345 ms | 5 |
+| off, seeds 101 to 103 | 28 | 445 ms | 1,320 ms | 1,917 ms | 1,917 ms | 347 ms | 4 |
+| on, seeds 101 to 103 | 26 | 421 ms | 954 ms | 1,426 ms | 1,426 ms | 326 ms | 2 |
 
 Every leader kill in those runs had a new leader taking writes within the 60 s
 limit.
+
+Pre-vote and CheckQuorum make no difference to failover that 26 to 28 samples
+can show. The p50 moved by 24 ms, which is inside the spread between the runs
+of one setting. The slowest samples are lower with the options on, and I would
+not read that as a result: a p99 here is the single slowest sample. The options
+stop a returning node from deposing a leader; they do not stop two
+pre-candidates both gathering a pre-vote majority and then splitting the real
+vote, so the slow failovers that look like split votes (1.3 to 1.4 s with the
+options on) are still there. I did not check that those are split votes.
 
 For comparison, the in-process measurement above (three nodes on loopback, 30
 runs, stopping the leader's server) gave a p50 of 805 ms and a p99 of 2.07 s.
@@ -775,7 +970,7 @@ looks like: the next round costs another full timeout.
 
 ```
 raft/    the deterministic core
-  node.go       Step / Tick / Propose / ReadIndex / Ready; election, replication, commit rule
+  node.go       Step / Tick / Propose / ReadIndex / Ready; election with pre-vote and CheckQuorum, replication, commit rule
   log.go        in-memory log with the hash chain, conflict detection, unstable suffix
   chain.go      hash function, NewEntry, Verify
   types.go      Entry, Message, HardState, ReadState, Ready
@@ -807,6 +1002,7 @@ cmd/chainlog     the client
 cmd/chaos        the real-process fault test driver: workload, faults, final checks
   faults.go     the fault schedule     check.go     the final checks and the windowed Porcupine run
   workload.go   clients and history    failover.go  the failover probe
+  terms.go      polls node terms and leaders during the run
 Dockerfile, docker-compose.yml   the five-node cluster the driver runs against
 .github/workflows/chaos.yml      manual 3-minute chaos run
 integration/     three real nodes over gRPC with a WAL: replication, failover, restart, retries, measurements
@@ -815,11 +1011,11 @@ scripts/mutation-check.sh
 
 ## Scope
 
-In: leader election, log replication, the commit rule, persistence of term,
-vote and log on a write-ahead log, the conflict-index optimisation, the hash
-chain, ReadIndex reads, idempotent appends, batching, gRPC peers and clients,
-the simulator with its clients and checkers, and Porcupine on the client
-history.
+In: leader election with pre-vote and CheckQuorum, log replication, the commit
+rule, persistence of term, vote and log on a write-ahead log, the conflict-index
+optimisation, the hash chain, ReadIndex reads, idempotent appends, batching,
+gRPC peers and clients, the simulator with its clients and checkers, and
+Porcupine on the client history.
 
 Out for now:
 
@@ -827,10 +1023,9 @@ Out for now:
   restart. The log is indexed without an offset today; snapshots will add one.
 - Reads on followers, or forwarding them to the leader.
 - Membership changes. The peer set is fixed at start.
-- Pre-vote and leader leases. A node coming back from a partition with an
-  inflated term can force a healthy leader to step down. This costs availability,
-  not safety, and the sweep exercises it constantly. In the hand run above the
-  term reached 4 after one leader kill and one restart.
+- Leader leases. Reads use ReadIndex, which costs a heartbeat round a read.
+- Mixed settings. Every node of a cluster should run the same pre-vote and
+  CheckQuorum settings; a cluster that mixes them is not tested.
 - Session expiry for idempotent appends, and removing the duplicate entries a
   racing retry leaves in the log (see above).
 - Torn and partial writes injected through the WAL inside the simulator.
@@ -845,7 +1040,5 @@ checkpoint, another service).
 
 ## What is next
 
-Pre-vote, so a node that comes back from a partition cannot depose a healthy
-leader; the fault runs show how often that happens (a node's term was 433 after one
-ten-minute run). Snapshots and log compaction. Network faults that delay and
-drop instead of cutting cleanly (for example `tc netem` inside the containers).
+Snapshots and log compaction. Network faults that delay and drop instead of
+cutting cleanly (for example `tc netem` inside the containers).
