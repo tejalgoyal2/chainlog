@@ -21,6 +21,9 @@ survived=0
 verdict() {
   if echo "$1" | grep -q '^ok'; then
     echo survived
+  elif echo "$1" | grep -q 'linearizability check inconclusive' && ! echo "$1" | grep -qE 'violated|not linearizable|panic:'; then
+    # A Porcupine timeout fails the sweep but is not a catch.
+    echo "survived (a linearizability check timed out: $(echo "$1" | grep -m1 'inconclusive' | sed -E 's/.*(seed [0-9]+).*/\1/'))"
   else
     echo "caught: $(echo "$1" | grep -m1 -E 'seed [0-9]+ \(|panic:' | sed 's/^ *[^ ]* //' | cut -c1-100)"
   fi

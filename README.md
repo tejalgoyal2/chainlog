@@ -673,35 +673,50 @@ voted land on different nodes once the two runs diverge, so the counts differ.
 
 A green run only means something if the simulator can go red. So
 `scripts/mutation-check.sh` plants known mistakes into a throwaway copy of the
-code and checks which suites notice (1,000 seeds per cluster size, run on
-2026-12-20). The sweep runs twice, once with the continuous invariants only and
-once with Porcupine added, and each time under pre-vote and CheckQuorum off and
-on:
+code and checks which suites notice (500 seeds per cluster size, the setting CI
+uses, run on 2026-12-20). The sweep runs three times: once with the continuous
+invariants only, once with Porcupine added, and once with compaction off, because
+with it on a follower never falls far enough behind for the replication path to
+see a long catch-up. Each runs under pre-vote and CheckQuorum off and on:
 
-| Planted bug | Table tests | Sweep, invariants only | Sweep, with Porcupine |
-| --- | --- | --- | --- |
-| Quorum is one vote too small | caught | caught (seed 1, Election Safety) | caught (same) |
-| Vote granted without the log up-to-date check | caught | caught (seed 1, Leader Completeness) | caught (same) |
-| `votedFor` not persisted | caught | caught (seed 192, Election Safety) | caught (same) |
-| Follower truncates on every AppendEntries | caught | caught (seed 1, committed index overwritten) | caught (same) |
-| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | caught (seed 1, panic) | caught (same) |
-| New leader appends no no-op | caught | caught (seed 79, liveness) | caught (same) |
-| Commit counts entries from older terms (Figure 8) | caught | survived | survived |
-| Stale rejections move `nextIndex` | caught | survived | survived |
-| Leader serves reads without the quorum confirmation | caught | survived | caught (seed 3, 3 nodes) |
-| Pre-vote raises the receiver's term | caught | caught (seed 1, liveness) | caught (same) |
-| Pre-vote ignores whether the candidate's log is up to date | caught | survived | survived |
-| Pre-vote granted although a leader was heard from lately | caught | survived | survived |
-| One pre-vote is enough to start the election | caught | survived | survived |
-| CheckQuorum never steps the leader down | caught | survived | survived |
-| CheckQuorum followers still adopt a higher term from a vote request | caught | survived | survived |
+| Planted bug | Table tests | Sweep, invariants only | Sweep, with Porcupine | Sweep, compaction off |
+| --- | --- | --- | --- | --- |
+| Quorum is one vote too small | caught | caught (seed 1, Election Safety) | caught (same) | caught (same) |
+| Vote granted without the log up-to-date check | caught | caught (seed 1, Leader Completeness) | caught (same) | caught (same) |
+| `votedFor` not persisted | caught | caught (seed 125, Election Safety) | caught (same) | caught (seed 192) |
+| Follower truncates on every AppendEntries | caught | caught (seed 1, committed index overwritten) | caught (same) | caught (same) |
+| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | survived | survived | caught (seed 2, log slice past the end) |
+| New leader appends no no-op | caught | caught (seed 97, liveness) | caught (same) | caught (seed 79) |
+| Commit counts entries from older terms (Figure 8) | caught | survived | survived | survived |
+| Stale rejections move `nextIndex` | caught | survived | survived | survived |
+| Leader serves reads without the quorum confirmation | caught | survived | caught (seed 1, 3 nodes) | survived |
+| Pre-vote raises the receiver's term | caught | caught (seed 1, liveness) | caught (same) | caught (same) |
+| Pre-vote ignores whether the candidate's log is up to date | caught | survived | survived | survived |
+| Pre-vote granted although a leader was heard from lately | caught | survived | survived | survived |
+| One pre-vote is enough to start the election | caught | survived | survived | survived |
+| CheckQuorum never steps the leader down | caught | survived | a check timed out (seed 396), no violation | survived |
+| CheckQuorum followers still adopt a higher term from a vote request | caught | survived | survived | survived |
+| Compaction drops one entry too many | caught | caught (seed 1, host contract) | caught (same) | survived |
+| Compaction may pass the applied index | caught | survived | survived | survived |
+| Leader sends entries, not a snapshot, below its first index | caught | caught (seed 1, panic) | caught (same) | survived |
+| Follower installs a snapshot that is not ahead of its commit index | caught | caught (seed 52, Leader Completeness) | caught (same) | survived |
+| Follower accepts a snapshot whose last entry has another hash | caught | survived | survived | survived |
+| Follower keeps its old log after installing a snapshot | caught | caught (seed 1, host contract) | caught (same) | survived |
+| Follower treats a message that starts below its snapshot as a mismatch | caught | caught (seed 3, panic) | caught (same) | survived |
+| Term hint ignores the first index held | caught | caught (seed 3, panic) | caught (same) | survived |
 
 The row for reads is what Porcupine adds. With the quorum round skipped, a leader in
 a minority partition answers reads from its own stale state. Every Raft
 invariant still holds, because nothing about the log is wrong; only the answers
-are.
+are. The `LeaderCommit` row is what the compaction-off column adds: with
+compaction on, no follower is ever more than a batch of 64 entries behind when
+AppendEntries reaches it, so a follower never commits past the end of its log. The
+log slice check in `raftLog.slice` turns that mistake into a panic in every run;
+before it, whether the mutant was caught depended on spare capacity in a slice. The
+compaction rows survive the compaction-off column because there is no compaction to
+plant them in.
 
-Seven mutants survive both sweeps and are caught only by table tests. The Figure 8
+Nine mutants survive every sweep and are caught only by table tests. The Figure 8
 hazard needs an exact log that the sweep's new leaders mask by appending their
 no-op first, and stale rejections cost speed, not safety. The five pre-vote and
 CheckQuorum mutants that survive change who may campaign and when a leader gives
@@ -711,9 +726,15 @@ too eagerly or a leader that steps down too late does not break. Pre-vote
 that ignores the log is still safe, because the real vote checks it. The
 needless step-down counter above is a measurement and not a check, so a sweep
 does not fail on it. The one pre-vote mutant the sweep caught raises the
-receiver's term without a vote. The table tests are the
-primary defence for these rules, and the sweep is the primary defence for the
-interleavings. None of the fifteen mutants touches the batching change, so the
+receiver's term without a vote. Of the two compaction mutants that survive,
+compacting past the applied index is something the simulator's host never asks
+for, and a snapshot whose last entry has another hash is something no honest
+node sends; the table tests are the only defence against both, and they have it.
+CheckQuorum never stepping down was the one sweep outcome that is not a clean
+survive: a linearizability check timed out, which fails the sweep but is not a
+violation, and the script now reports it as such. The table tests are the primary
+defence for these rules, and the sweep is the primary defence for the
+interleavings. None of the mutants touches the batching change, so the
 sweep's coverage of it comes from the held-back proposals and the invariants,
 not from a planted bug that I watched it catch.
 
