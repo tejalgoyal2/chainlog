@@ -321,12 +321,12 @@ func TestGoldenTraces(t *testing.T) {
 		snap  int
 		hash  string
 	}{
-		{1, 3, allModes[0], 0, "b4082cf60b70c0f442b4566ee299bcbf68cc7482737ac62e117680b5cf0f3e4b"},
-		{1, 5, allModes[0], 0, "6b5842213964b133ef1b38200d8032dc7a5c3860c8553b8b3705f3424a33ddb3"},
-		{1, 3, allModes[3], 0, "6278c0b97dec8a625128184ea4efec40c2ed98c92f477ef5e98c5ec25afeefb1"},
-		{1, 5, allModes[3], 0, "dc9289bd779ad790cbabe13a2640e44abfa635d479f75167bc78b4518774e0ca"},
-		{1, 3, allModes[0], 8, "104cfd7c0fb0e297a5e593764466ee455f35305f1b1167feaef7f41ef05962bb"},
-		{1, 5, allModes[3], 8, "d7c8c6d93f403c2bcc3707c82adac9f26f8c439531218936617c346de19f819c"},
+		{1, 3, allModes[0], 0, "ea9a64a9bc99e0745ad63c50cbd3bf79b260f20d0f2fc9761f85882fbb4f8321"},
+		{1, 5, allModes[0], 0, "71b740be54746433c7d95ca37dd354556d5692124d996c2f642969a6d2e82523"},
+		{1, 3, allModes[3], 0, "923e87fea8faff077c8dbe53a4e5be27b84c555c132fbbe65dac2abf36b8a5f5"},
+		{1, 5, allModes[3], 0, "a43e63b7eb8534369e8a0928b54eb08b0a52f418ebc3cd074a10776f44f44b20"},
+		{1, 3, allModes[0], 8, "ea68cbc1cf8dcd4eb45e1a033b8c470fbbb7b64f9f3040157a59d67eedb6c105"},
+		{1, 5, allModes[3], 8, "c5f51d91c39daffe60f6f21fbd7889fd2de61092b91c19448217a0968ae1bd53"},
 	}
 	for _, g := range golden {
 		cfg := g.mode.config(g.seed, g.nodes)
@@ -454,4 +454,28 @@ func TestSnapshotsAreExercised(t *testing.T) {
 		t.Fatalf("a snapshot path went unexercised in 60 seeds: %+v", tot)
 	}
 	t.Logf("60 seeds: %d snapshots, %d installs, %d chunks, %d crashes mid-install", tot.Snapshots, tot.Installs, tot.Chunks, tot.InstallCrashes)
+}
+
+// A follower that comes back far behind is sent what it lacks, not many copies
+// of it. The check is on entries, because a replication protocol that sends
+// everything many times still ends with identical logs.
+func TestReturningFollowerIsSentEachEntryOnce(t *testing.T) {
+	for _, nodes := range []int{3, 5} {
+		for seed := uint64(1); seed <= 5; seed++ {
+			r := Run(Config{Seed: seed, Nodes: nodes, Calm: true, OutageNode: nodes, OutageFrom: 2_000, OutageUntil: 20_000})
+			if r.Violation != nil {
+				t.Fatalf("seed %d: %v", seed, r.Violation)
+			}
+			for i, got := range r.Stats.EntriesDelivered {
+				need := r.Stats.EntriesStored[i]
+				if i == nodes-1 && need < 300 {
+					t.Fatalf("seed %d: node %d stored only %d entries, too few to show anything", seed, i+1, need)
+				}
+				if got*10 > need*11 {
+					t.Errorf("seed %d, %d nodes: node %d was delivered %d entries to store %d", seed, nodes, i+1, got, need)
+				}
+			}
+			t.Logf("seed %d, %d nodes: delivered %v, stored %v", seed, nodes, r.Stats.EntriesDelivered, r.Stats.EntriesStored)
+		}
+	}
 }

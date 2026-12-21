@@ -113,6 +113,10 @@ type Status struct {
 	ChainRejects int
 }
 
+// resendHeartbeats is how many heartbeat intervals a batch of entries may go
+// unanswered before the leader takes it for lost and sends it again.
+const resendHeartbeats = 2
+
 // Node is one Raft participant. It is not safe for concurrent use; the host
 // serialises all calls.
 type Node struct {
@@ -139,6 +143,13 @@ type Node struct {
 	votes []bool   // candidate or pre-candidate: votes[i] is peers[i]'s grant
 	next  []uint64 // leader: next index to send to peers[i]
 	match []uint64 // leader: highest index known replicated on peers[i]
+
+	// Flow control, leader only: at most one batch of entries is outstanding to
+	// a peer. inflight[i] is the last index of the batch sent to peers[i] and
+	// not yet answered, or 0 when there is none; sentAt[i] is the value of now
+	// when it was sent.
+	inflight []uint64
+	sentAt   []uint64
 
 	// ReadIndex state, leader only (see ReadIndex).
 	readSeq    uint64     // number of the last read round started this term
@@ -245,7 +256,7 @@ func (n *Node) Tick() {
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.cfg.HeartbeatTick {
 			n.heartbeatElapsed = 0
-			n.broadcastAppend()
+			n.broadcastHeartbeat()
 		}
 		return
 	}
@@ -260,11 +271,12 @@ func (n *Node) Tick() {
 // known only when it later appears in Ready.CommittedEntries.
 //
 // Propose does not send anything. It records that followers are owed entries,
-// and the next Ready carries one AppendEntries per peer for everything proposed
-// since the last one. A host that calls Propose for each of many queued client
-// requests before taking a Ready therefore replicates them all in one message
-// per peer (up to MaxEntriesPerMsg) and one disk write, instead of one of each
-// per request.
+// and the next Ready carries one AppendEntries for everything proposed since
+// the last one to each peer with no batch outstanding; a peer with one gets
+// them when it answers. A host that calls Propose for each of many queued
+// client requests before taking a Ready therefore replicates them all in one
+// message per peer (up to MaxEntriesPerMsg) and one disk write, instead of one
+// of each per request.
 func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	if len(data) == 0 {
 		return 0, 0, ErrEmptyCommand
@@ -361,7 +373,7 @@ func (n *Node) ReadIndex(ctx []byte) error {
 	}
 	n.readQueue = append(n.readQueue, req)
 	if n.startRound() {
-		n.broadcastAppend()
+		n.broadcastHeartbeat()
 	}
 	return nil
 }
@@ -413,7 +425,7 @@ func (n *Node) ackRound(p int, seq uint64) {
 	if acks >= n.quorum() {
 		n.finishRound()
 		if n.startRound() {
-			n.broadcastAppend()
+			n.broadcastHeartbeat()
 		}
 	}
 }
@@ -527,6 +539,7 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	n.state = Follower
 	n.leader = lead
 	n.votes, n.next, n.match, n.lastHeard = nil, nil, nil, nil
+	n.inflight, n.sentAt = nil, nil
 	// Reads that were waiting on this leader are abandoned: it no longer knows
 	// it can answer them. The host fails them.
 	n.readQueue, n.round = nil, nil
@@ -599,6 +612,8 @@ func (n *Node) becomeLeader() {
 	}
 	n.next = make([]uint64, len(n.peers))
 	n.match = make([]uint64, len(n.peers))
+	n.inflight = make([]uint64, len(n.peers))
+	n.sentAt = make([]uint64, len(n.peers))
 	for i := range n.peers {
 		n.next[i] = n.log.lastIndex() + 1
 	}
@@ -861,8 +876,14 @@ func (n *Node) handleAppResp(m Message) {
 		if n.next[p] < m.MatchIndex+1 {
 			n.next[p] = m.MatchIndex + 1
 		}
+		// Only an answer that covers the outstanding batch releases it. The
+		// answer to a heartbeat, or to an earlier batch, leaves it in place, so
+		// neither starts a second chain of batches.
+		if m.MatchIndex >= n.inflight[p] {
+			n.inflight[p] = 0
+		}
 		n.maybeCommit()
-		if n.next[p] <= n.log.lastIndex() {
+		if n.next[p] <= n.log.lastIndex() && !n.outstanding(p) {
 			n.sendAppend(p)
 		}
 		return
@@ -881,6 +902,7 @@ func (n *Node) handleAppResp(m Message) {
 		return // stale or duplicate rejection: we already moved past it
 	}
 	n.next[p] = next
+	n.inflight[p] = 0 // whatever was outstanding started in the wrong place
 	n.sendAppend(p)
 }
 
@@ -897,13 +919,21 @@ func (n *Node) maybeCommit() {
 		return
 	}
 	n.commit = q
-	n.startRound()      // reads may have been waiting for the first commit of the term
-	n.broadcastAppend() // tell followers right away instead of at the next heartbeat
+	// Followers are told of the new commit index right away instead of at the
+	// next heartbeat; one with a batch outstanding learns it from the next
+	// message it gets. Reads may have been waiting for the first commit of the
+	// term, and their round needs a message to every peer.
+	if n.startRound() {
+		n.broadcastHeartbeat()
+	} else {
+		n.broadcastAppend()
+	}
 }
 
-// broadcastAppend sends every peer the entries it is missing. It covers
-// anything Propose owed, so it clears appendDue.
-func (n *Node) broadcastAppend() {
+// broadcastHeartbeat sends every peer an AppendEntries: the entries it is
+// missing, or none while a batch to it is outstanding. It covers anything
+// Propose owed, so it clears appendDue.
+func (n *Node) broadcastHeartbeat() {
 	n.appendDue = false
 	for i := range n.peers {
 		if i != n.self {
@@ -912,6 +942,28 @@ func (n *Node) broadcastAppend() {
 	}
 }
 
+// broadcastAppend is broadcastHeartbeat for when there is nothing to say to a
+// peer that already has a batch outstanding: it is left out.
+func (n *Node) broadcastAppend() {
+	n.appendDue = false
+	for i := range n.peers {
+		if i != n.self && !n.outstanding(i) {
+			n.sendAppend(i)
+		}
+	}
+}
+
+// outstanding reports whether a batch of entries to peers[p] is still waiting
+// for its answer and is not yet old enough to be taken for lost.
+func (n *Node) outstanding(p int) bool {
+	return n.inflight[p] != 0 && n.now-n.sentAt[p] < uint64(resendHeartbeats*n.cfg.HeartbeatTick)
+}
+
+// sendAppend sends peers[p] the entries from next[p], up to MaxEntriesPerMsg,
+// and records them as outstanding. While a batch is already outstanding it
+// sends a heartbeat instead: no entries, placed after the last entry the peer
+// is known to hold, so that the peer accepts it whether or not the batch has
+// arrived.
 func (n *Node) sendAppend(p int) {
 	prev := n.next[p] - 1
 	var round uint64
@@ -922,15 +974,29 @@ func (n *Node) sendAppend(p int) {
 		// The entry before the one this peer needs was compacted away: send the
 		// snapshot. The host moves the entries; the answer carries the index
 		// the peer reached.
+		n.inflight[p] = 0
 		n.send(Message{Type: MsgSnap, To: n.peers[p], Term: n.term, ReadRound: round, Snap: n.snap})
 		return
 	}
+	var entries []Entry
+	if n.outstanding(p) {
+		// The leader cannot describe an entry below its offset. A peer that
+		// does not hold the one at the offset rejects this and gets the
+		// snapshot.
+		prev = maxU64(n.match[p], n.log.offset)
+	} else {
+		hi := minU64(n.log.lastIndex()+1, n.next[p]+uint64(n.cfg.MaxEntriesPerMsg))
+		entries = n.log.slice(n.next[p], hi)
+		n.inflight[p] = 0
+		if len(entries) > 0 {
+			n.inflight[p], n.sentAt[p] = entries[len(entries)-1].Index, n.now
+		}
+	}
 	prevTerm, _ := n.log.term(prev)
-	hi := minU64(n.log.lastIndex()+1, n.next[p]+uint64(n.cfg.MaxEntriesPerMsg))
 	n.send(Message{
 		Type: MsgApp, To: n.peers[p], Term: n.term, ReadRound: round,
 		PrevLogIndex: prev, PrevLogTerm: prevTerm, PrevHash: n.log.hash(prev),
-		Entries: n.log.slice(n.next[p], hi), LeaderCommit: n.commit,
+		Entries: entries, LeaderCommit: n.commit,
 	})
 }
 

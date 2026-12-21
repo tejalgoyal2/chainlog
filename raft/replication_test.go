@@ -166,6 +166,10 @@ func TestProposalsBetweenReadiesShareOneAppend(t *testing.T) {
 	n := newTestNode(t, 1, 3, HardState{})
 	become(t, n)
 	n.Ready() // discard the election traffic
+	for _, p := range []ID{2, 3} {
+		ackFrom(n, p, n.log.lastIndex()) // the no-op is no longer outstanding
+	}
+	n.Ready()
 	n.cfg.MaxEntriesPerMsg = 8
 
 	for i := 0; i < 20; i++ {
