@@ -636,40 +636,51 @@ loopback, each with a WAL and an audit store in a temporary directory:
 
 ### Results
 
-Sweeps run on 2026-12-20 on a 12-core Apple M4 Pro laptop, every fault on, all
-invariants checked after every step, and Porcupine checking the client history
-of every seed:
+Sweeps run on 2026-12-20 on a 12-core Apple M4 Pro laptop, every fault on
+including compaction every 8 applied entries (`-snap-every=8`, the default),
+all invariants checked after every step, and Porcupine checking the client
+history of every seed:
 
 | Sweep | Pre-vote and CheckQuorum | Seeds | Porcupine | Wall time |
 | --- | --- | --- | --- | --- |
-| 3 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 3.6 s |
-| 3 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 3.6 s |
-| 5 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 8.2 s |
-| 5 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 8.6 s |
-| 3 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 1 inconclusive | 24 s |
-| 3 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 17 s |
-| 5 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 1 inconclusive | 41 s |
-| 5 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 41 s |
+| 3 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 5.3 s |
+| 3 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 5.6 s |
+| 5 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 1 inconclusive | 15.7 s |
+| 5 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 13.5 s |
+| 3 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 0 inconclusive | 24.5 s |
+| 3 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 23.6 s |
+| 5 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 0 inconclusive | 58.8 s |
+| 5 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 1 inconclusive | 66.3 s |
 
-All 48,000 runs (24,000 per setting) passed every invariant. Porcupine checked
-48,000 histories and found no violation: about 10.7 million client operations
-with the options off and 11.7 million with them on. Two checks hit the 10 second
-limit, both with the options off, and are inconclusive: seed 105904 with 3 nodes
-(461 operations, 12 pending appends) and seed 102435 with 5 nodes (500
-operations, 16 pending appends). With the options off, histories average about
-414 operations with 3 nodes and 477 with 5; with them on, 448 and 525.
+All 48,000 runs (24,000 per setting) passed every invariant, including the
+snapshot invariants. Porcupine checked 48,000 histories and found no violation.
+Two checks hit the 10 second limit and are inconclusive: seed 638 with 5 nodes,
+options off (343 operations, 19 pending appends), and seed 105530 with 5 nodes,
+options on (511 operations, 12 pending appends). Histories average 398 to 429
+operations with 3 nodes and 453 to 505 with 5.
 
-With the options off the runs covered about 611 million simulated events and 281
-million messages (13.7 million dropped at random, 51.5 million cut by
-partitions, 9.9 million sent to a crashed node), with 445,502 injected
-partitions, 556,695 node crashes and 442,525 leader elections. Clients made 13.9
-million append attempts; 6.0 million commands were applied, and every
-acknowledged one was found on every node after healing. With them on: about 631
-million events and 284 million messages (14.2 million dropped, 44.7 million cut
-by partitions, 10.0 million sent to a crashed node), 446,440 partitions, 460,196
-crashes and 388,891 leader elections, 15.3 million append attempts and 6.5
-million commands applied. The seeds are the same, but faults aimed at the leader or at a node that just
-voted land on different nodes once the two runs diverge, so the counts differ.
+The same sweep with compaction off (`-snap-every=0`) is what CI runs at 500
+seeds next to the default one.
+
+With the options off the runs covered about 601 million simulated events and 273
+million messages (13.1 million dropped at random, 50.2 million cut by
+partitions, 11.7 million sent to a crashed node), with 446,314 injected
+partitions, 601,710 node crashes and 447,052 leader elections. Clients sent 13.9
+million commands and 5.7 million were acknowledged; every acknowledged one was
+found on every node after healing. With them on: about 622 million events and
+277 million messages (13.5 million dropped, 42.9 million cut by partitions, 11.6
+million sent to a crashed node), 446,456 partitions, 507,448 crashes and 406,422
+leader elections, 15.4 million commands sent and 6.2 million acknowledged. The
+seeds are the same, but faults aimed at the leader or at a node that just voted
+land on different nodes once the two runs diverge, so the counts differ.
+
+Compaction was exercised in nearly every run. With the options off the nodes
+took 2.29 million snapshots, followers installed 107,441 of them, 2.29 million
+chunks of the store moved between nodes, and a node crashed in the middle of an
+install 50,469 times. With them on: 2.47 million snapshots, 127,261 installs,
+2.68 million chunks and 52,224 crashes mid-install. `TestSnapshotsAreExercised`
+fails if a short sweep stops taking and installing snapshots, so the numbers
+cannot quietly go to zero.
 
 A green run only means something if the simulator can go red. So
 `scripts/mutation-check.sh` plants known mistakes into a throwaway copy of the
@@ -751,41 +762,42 @@ never changes a node's address.
 ### Pre-vote and CheckQuorum in the simulator
 
 The same 10,000 seeds (100000-109999) at each cluster size, run under all four
-settings, per run. A campaign is a node becoming a candidate; it is each time a
-node raised its own term. "Highest term" is the largest term any node reached.
-A needless step-down is defined above. Each cell is median / p99 / max over the
-10,000 runs. Command:
+settings with compaction every 8 applied entries, per run, on 2026-12-20. A
+campaign is a node becoming a candidate; it is each time a node raised its own
+term. "Highest term" is the largest term any node reached. A needless step-down
+is defined above. Each cell is median / p99 / max over the 10,000 runs. Command:
 `go test ./sim -run TestCompareModes -compare -seeds=10000 -seed-start=100000 -modes=off,prevote,checkquorum,on -v`.
 
 3 nodes:
 
 | Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
 | --- | --- | --- | --- | --- | --- |
-| both off | 134 / 189 / 227 | 224 / 366 / 474 | 15 / 27 / 38 | 3 / 12 / 21 | 9,290 |
-| pre-vote only | 16 / 32 / 52 | 16 / 34 / 53 | 12 / 23 / 32 | 0 / 2 / 3 | 2,256 |
-| CheckQuorum only | 151 / 197 / 218 | 276 / 406 / 492 | 17 / 27 / 35 | 3 / 8 / 14 | 9,198 |
-| both on | 20 / 37 / 65 | 20 / 38 / 67 | 15 / 26 / 36 | 1 / 6 / 11 | 5,172 |
+| both off | 135 / 191 / 223 | 226 / 371 / 448 | 16 / 26 / 38 | 3 / 12 / 26 | 9,518 |
+| pre-vote only | 15 / 31 / 40 | 16 / 32 / 41 | 12 / 23 / 30 | 0 / 2 / 3 | 2,192 |
+| CheckQuorum only | 154 / 202 / 225 | 283 / 407 / 466 | 17 / 27 / 35 | 3 / 10 / 17 | 9,518 |
+| both on | 21 / 38 / 54 | 21 / 39 / 58 | 16 / 26 / 34 | 1 / 7 / 12 | 7,483 |
 
 5 nodes:
 
 | Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
 | --- | --- | --- | --- | --- | --- |
-| both off | 140 / 198 / 234 | 267 / 465 / 603 | 21 / 35 / 45 | 6 / 19 / 32 | 9,908 |
-| pre-vote only | 22 / 47 / 69 | 23 / 50 / 78 | 14 / 29 / 38 | 0 / 2 / 5 | 1,866 |
-| CheckQuorum only | 156 / 205 / 223 | 318 / 508 / 750 | 20 / 32 / 42 | 4 / 10 / 16 | 9,868 |
-| both on | 26 / 51 / 75 | 29 / 56 / 78 | 17 / 31 / 40 | 1 / 5 / 9 | 5,405 |
+| both off | 145 / 202 / 225 | 278 / 471 / 596 | 21 / 35 / 46 | 7 / 20 / 31 | 9,934 |
+| pre-vote only | 21 / 45 / 60 | 23 / 49 / 64 | 14 / 28 / 36 | 0 / 2 / 3 | 1,846 |
+| CheckQuorum only | 160 / 210 / 232 | 332 / 517 / 644 | 20 / 32 / 40 | 5 / 12 / 17 | 9,917 |
+| both on | 28 / 51 / 77 | 30 / 56 / 85 | 17 / 31 / 42 | 1 / 6 / 10 | 7,578 |
 
-Medians for both on against both off: the highest term goes from 134 to 20 with
-3 nodes and from 140 to 26 with 5, campaigns from 224 to 20 and from 267 to 29,
-and needless step-downs from 3 to 1 and from 6 to 1. Fewer leaders are
-elected as well (15.8 to 15.4 on average with 3 nodes, 21.0 to 17.0 with 5), so
-the extra terms with the options off were elections that produced no leader.
+Medians for both on against both off: the highest term goes from 135 to 21 with
+3 nodes and from 145 to 28 with 5, campaigns from 226 to 21 and from 278 to 30,
+and needless step-downs from 3 to 1 and from 7 to 1. With 5 nodes fewer leaders
+are elected as well (21.4 to 17.7 on average), so the extra terms with the
+options off were elections that produced no leader; with 3 nodes the average is
+about the same (15.9 and 16.2).
 
 Pre-vote does nearly all of it. CheckQuorum alone does not lower the term: a
 candidate whose term is ignored by nodes with a leader never learns that term
-and keeps raising it, which is my reading of campaigns going up from 224 to 276.
-On top of pre-vote, CheckQuorum raises the needless step-downs from 0.25 to 1.0
-a run with 3 nodes (0.20 to 0.95 with 5) and the campaigns by 4 to 5 a run.
+and keeps raising it, which is my reading of campaigns going up from 226 to 283.
+On top of pre-vote, CheckQuorum raises the needless step-downs from 0.24 to 1.75
+a run with 3 nodes (0.20 to 1.72 with 5) and the campaigns by 5 to 7 a run.
 The simulator's election timeout is 100 ms, with latency spikes of up to 400 ms
 and drop rates up to 30%, so a leader sometimes hears from fewer than a majority
 for 100 ms while every link is open, and CheckQuorum then ends its term.
@@ -1068,6 +1080,10 @@ legal history passes.
 
 ### Results
 
+The runs in this section and the two after it were made before snapshots
+existed: every node kept its whole WAL. The runs with compaction on are in
+Snapshots on real processes, below them.
+
 All runs: 2026-12-20, Apple M4 Pro laptop (12 cores, 24 GB), macOS, Docker
 Desktop 29.6.1 (a Linux VM with 12 CPUs and 8 GB, kernel 6.12.76), Go 1.27.5,
 8 clients, half appends and half reads, 128-byte payloads.
@@ -1208,6 +1224,45 @@ shortest of four draws from 300-600 ms comes sooner than the shortest of two.
 That is a guess and I did not test it. With 19 to 60 samples a p99 is the single
 slowest sample, and the slow ones here (1.2 to 3 s) are what a split vote or two
 looks like: the next round costs another full timeout.
+
+### Snapshots on real processes
+
+Three runs of 5 minutes at seeds 201, 202 and 203, on 2026-12-20 on the same
+machine and Docker VM as the runs above, with 8 clients, half appends and half
+reads, 128-byte payloads, and the compose file's default of a compaction every
+200 applied entries (`SNAPSHOT_EVERY`). Each started from a fresh cluster
+(`docker compose down -v` between runs). The command was
+`go run ./cmd/chaos --up --duration 5m --seed N`. The driver counts snapshots
+from each container's log, which keeps everything the container printed across
+its restarts; the nodes' own counters start again at zero when a node is killed.
+
+| Seed | Duration | Operations | Appends acked | Kills (leader) | Pauses | Partitions | Majority losses | Snapshots taken | Installed | Transfers failed | Lost writes | Applied twice | Verify failures | Windows ok | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 201 | 5m05s | 700,893 | 350,896 | 29 (7) | 25 | 14 | 3 | 6,543 | 100 | 0 | 0 | 0 | 0 | 206 / 206 | passed |
+| 202 | 5m01s | 795,552 | 398,690 | 31 (11) | 21 | 18 | 1 | 7,292 | 149 | 0 | 0 | 0 | 0 | 224 / 224 | passed |
+| 203 | 5m00s | 657,655 | 328,826 | 30 (6) | 27 | 16 | 4 | 6,006 | 181 | 1 | 0 | 0 | 0 | 187 / 187 | passed |
+
+After each run the final checks read every node's whole log through `Entries`,
+which is now served from the audit stores (350,947, 398,743 and 328,876 entries),
+and compared nodes 2 to 5 with node 1 entry by entry. All 350,903, 398,701 and
+328,832 acknowledged appends were found, at the index and with the hash they
+were acknowledged with. Every run ended with the Raft log on each node starting
+within 200 to 400 entries of the end of the log (for example, after 350,644 to
+350,706 of 350,947 in run 1), so compaction was running up to the last entry. The
+largest window held 4,491, 4,508 and 4,657 operations and Porcupine finished all
+of them. Racing retries put 1, 0 and 0 extra entries in the logs, each marked a
+duplicate by every node.
+
+What the table leaves out: one snapshot transfer failed in run 203. I did not
+look at why before the containers were removed, so I cannot say. A transfer that
+fails because the leader was killed or partitioned mid-stream is expected, and
+the leader repeats the snapshot at its next heartbeat; the run's checks passed. A
+"snapshots installed" count is a node adopting a snapshot from a leader, which
+happened 100 to 181 times in five minutes. I expect most were nodes that were
+killed or cut off for a few seconds while the others wrote more than a few
+hundred entries, but I did not tie them to faults. A seed
+repeats the fault schedule and not the run, so I cannot say what any one fault did
+to the nodes in a run.
 
 ### What this does not test
 
