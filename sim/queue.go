@@ -28,6 +28,7 @@ const (
 	evFetch                     // a snapshot transfer request reaches the node holding the entries
 	evChunk                     // a chunk of store entries reaches the node installing a snapshot
 	evInstall                   // a node whose store now holds a snapshot's entries tells its raft node
+	evOutage                    // Config.OutageNode goes down
 )
 
 // event is one scheduled occurrence. Events with equal time run in the order

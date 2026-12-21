@@ -132,13 +132,7 @@ func (c *cluster) crash(i, downFor int) {
 	if !n.up {
 		return
 	}
-	if n.installing {
-		c.stats.InstallCrashes++
-	}
-	n.up, n.node, n.props, n.reads = false, nil, nil, nil
-	n.epoch++ // invalidate its pending tick
-	c.stats.Crashes++
-	c.tr.printf(c.now, "chaos crash n%d (log=%d term=%d)", n.id, len(n.log), n.hs.Term)
+	c.kill(i)
 	down := downFor
 	if down == 0 {
 		down = c.chaosRng.Range(100, 3000)
@@ -149,6 +143,27 @@ func (c *cluster) crash(i, downFor int) {
 		down = c.chaosRng.Range(1, down) // a crash-and-instant-restart
 	}
 	c.push(event{at: c.now + Time(down), kind: evRestart, node: i, epoch: n.epoch})
+}
+
+// kill stops node i without saying when it comes back.
+func (c *cluster) kill(i int) {
+	n := c.nodes[i]
+	if n.installing {
+		c.stats.InstallCrashes++
+	}
+	n.up, n.node, n.props, n.reads = false, nil, nil, nil
+	n.epoch++ // invalidate its pending tick
+	c.stats.Crashes++
+	c.tr.printf(c.now, "chaos crash n%d (log=%d term=%d)", n.id, len(n.log), n.hs.Term)
+}
+
+// outage is Config.OutageNode going down: the node stays down until
+// OutageUntil.
+func (c *cluster) outage(i int) {
+	if n := c.nodes[i]; n.up {
+		c.kill(i)
+		c.push(event{at: c.cfg.OutageUntil, kind: evRestart, node: i, epoch: n.epoch})
+	}
 }
 
 func (c *cluster) restart(i int) {

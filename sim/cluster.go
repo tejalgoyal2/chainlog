@@ -37,6 +37,14 @@ type Config struct {
 	// this set is expected to fail with a hash-chain violation.
 	TamperAt   Time
 	TamperNode int
+
+	// Calm runs the workload with no injected faults.
+	Calm bool
+	// OutageNode, if non-zero, stops that node (1-based) at OutageFrom and
+	// starts it again at OutageUntil, to show what it costs to bring a node
+	// that fell behind up to date.
+	OutageNode              int
+	OutageFrom, OutageUntil Time
 }
 
 func (c Config) withDefaults() Config {
@@ -76,6 +84,12 @@ type Stats struct {
 	Installs        int // snapshots a node adopted from a leader
 	Chunks          int // chunks of store entries a node appended while installing
 	InstallCrashes  int // crashes of a node that was in the middle of installing
+	// By node, index 0 is node 1. EntriesDelivered counts the entries in every
+	// AppendEntries that reached the node while it was up, duplicates included;
+	// EntriesStored counts those it had to write to its log, which is what it
+	// needed. A leader's own appends are in neither.
+	EntriesDelivered []int
+	EntriesStored    []int
 }
 
 // Result is the outcome of one run.
@@ -191,6 +205,8 @@ func Run(cfg Config) (res Result) {
 		batchRng:  Stream(cfg.Seed, "batch", 0),
 		net:       newNetwork(cfg.Nodes, Stream(cfg.Seed, "net", 0)),
 	}
+	c.stats.EntriesDelivered = make([]int, cfg.Nodes)
+	c.stats.EntriesStored = make([]int, cfg.Nodes)
 	defer func() {
 		if r := recover(); r != nil {
 			c.fail(InvPanic, "%v", r)
@@ -261,7 +277,12 @@ func (c *cluster) boot() {
 		c.clients[k] = client{hint: -1, cur: -1}
 		c.push(event{at: Time(c.clientRng.Range(50, 200)), kind: evClient, node: k})
 	}
-	c.push(event{at: Time(c.chaosRng.Range(300, 1200)), kind: evChaos})
+	if !c.cfg.Calm {
+		c.push(event{at: Time(c.chaosRng.Range(300, 1200)), kind: evChaos})
+	}
+	if c.cfg.OutageNode > 0 {
+		c.push(event{at: c.cfg.OutageFrom, kind: evOutage, node: c.cfg.OutageNode - 1})
+	}
 	c.healAt = c.cfg.ChaosFor
 	c.stopAt = c.healAt + 3_000
 	c.deadline = c.healAt + c.cfg.SettleFor
@@ -383,6 +404,8 @@ func (c *cluster) loop() {
 			}
 		case evTamper:
 			c.tamper(ev.node)
+		case evOutage:
+			c.outage(ev.node)
 		case evRestart:
 			if n := c.nodes[ev.node]; !n.up && n.epoch == ev.epoch {
 				c.restart(ev.node)
@@ -426,6 +449,7 @@ func (c *cluster) onDeliver(ev *event) {
 	}
 	c.stats.Delivered++
 	c.tr.printf(c.now, "deliver %v", ev.msg)
+	c.stats.EntriesDelivered[ev.node] += len(ev.msg.Entries)
 	if ev.msg.Type == raft.MsgSnap && uint64(len(n.store)) < ev.msg.Snap.Index {
 		// The raft node is told about a snapshot only once the store holds its
 		// entries; until then the host fetches them from the sender.
@@ -495,6 +519,9 @@ func (c *cluster) settle(i int) {
 				return
 			}
 			n.log = append(n.log[:persistFrom-1], rd.Entries...)
+			if n.node.Status().State != raft.Leader {
+				c.stats.EntriesStored[i] += len(rd.Entries)
+			}
 			if len(rd.Entries) > 1 && n.node.Status().State == raft.Leader {
 				c.stats.BatchedReadies++
 			}
