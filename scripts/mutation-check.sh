@@ -104,4 +104,9 @@ mutant "follower treats a message that starts below its snapshot as a mismatch" 
 mutant "term hint ignores the first index held" raft/log.go \
   's/for i > l\.firstIndex\(\) &&/for i > 1 \&\&/'
 
+mutant "leader sends entries although a batch is outstanding" raft/node.go \
+  's/return n\.inflight\[p\] != 0 && [^\n]*/return false/'
+mutant "an unanswered batch is never taken for lost" raft/node.go \
+  's/return n\.inflight\[p\] != 0 && [^\n]*/return n.inflight[p] != 0/'
+
 exit $survived
