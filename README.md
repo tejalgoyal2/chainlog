@@ -70,6 +70,21 @@ before taking a `Ready` therefore pays one disk write and one message per peer
 for all of them. That is the whole batching mechanism in the core, and the
 node's loop (below) is what feeds it.
 
+### Flow control
+
+A leader has at most one batch of entries outstanding to each follower. While it
+waits for the answer, new proposals stay in its log, and the next batch carries
+all of them. Heartbeats go out at their usual interval and carry the commit
+index and the ReadIndex round, but no entries; each sits right after the last
+entry the follower is known to hold, so the follower accepts it whether or not
+the batch has arrived. Only a success answer that covers the batch releases it,
+so the answer to a heartbeat, or a second copy of an older answer, starts
+nothing. A rejection moves `nextIndex` back and resends at once. A batch still
+unanswered after two heartbeat intervals (60 ms in `chainlogd`) is taken for
+lost and sent again at the next chance. A new leader starts with nothing
+outstanding. Snapshot offers are not limited this way: they are small, and the
+node ignores one while it is already fetching.
+
 ### Pre-vote and CheckQuorum
 
 Two options on `raft.Config`, both on in `chainlogd` (`--pre-vote` and
@@ -505,8 +520,15 @@ converge.
 
 The last row exists because the core batches proposals. Without it the
 simulator took a `Ready` after every request and never ran the batched path.
-The sweep report counts "leader saves of 2+ entries": 50,274 across the sweeps
+The sweep report counts "leader saves of 2+ entries": 96,715 across the sweeps
 below.
+
+A run also counts, for each node, the entries delivered to it in AppendEntries
+and the entries it had to write.
+`TestReturningFollowerIsSentEachEntryOnce` turns every fault off, stops one node
+for 18 virtual seconds, and fails if any node is delivered more than 1.1 times
+what it writes. It passes with the two numbers equal; with the leader as it was
+before flow control, followers were delivered about three times what they wrote.
 
 Every sweep runs under two settings of the core: pre-vote and CheckQuorum both
 off, and both on, which is what `chainlogd` runs. `-modes` takes `off`,
@@ -636,56 +658,64 @@ loopback, each with a WAL and an audit store in a temporary directory:
 
 ### Results
 
-Sweeps run on 2026-12-20 on a 12-core Apple M4 Pro laptop, every fault on
+Sweeps run on 2026-12-21 on a 12-core Apple M4 Pro laptop, every fault on
 including compaction every 8 applied entries (`-snap-every=8`, the default),
 all invariants checked after every step, and Porcupine checking the client
 history of every seed:
 
 | Sweep | Pre-vote and CheckQuorum | Seeds | Porcupine | Wall time |
 | --- | --- | --- | --- | --- |
-| 3 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 5.3 s |
-| 3 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 5.6 s |
-| 5 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 1 inconclusive | 15.7 s |
-| 5 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 13.5 s |
-| 3 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 0 inconclusive | 24.5 s |
-| 3 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 23.6 s |
-| 5 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 0 inconclusive | 58.8 s |
-| 5 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 1 inconclusive | 66.3 s |
+| 3 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 1 inconclusive | 13.2 s |
+| 3 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 4.4 s |
+| 5 nodes, seeds 1-2000 | off | 2,000 | 0 illegal, 0 inconclusive | 10.3 s |
+| 5 nodes, seeds 1-2000 | on | 2,000 | 0 illegal, 0 inconclusive | 10.7 s |
+| 3 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 4 inconclusive | 35.6 s |
+| 3 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 19.1 s |
+| 5 nodes, seeds 100000-109999 | off | 10,000 | 0 illegal, 2 inconclusive | 51.3 s |
+| 5 nodes, seeds 100000-109999 | on | 10,000 | 0 illegal, 0 inconclusive | 49.3 s |
 
 All 48,000 runs (24,000 per setting) passed every invariant, including the
 snapshot invariants. Porcupine checked 48,000 histories and found no violation.
-Two checks hit the 10 second limit and are inconclusive: seed 638 with 5 nodes,
-options off (343 operations, 19 pending appends), and seed 105530 with 5 nodes,
-options on (511 operations, 12 pending appends). Histories average 398 to 429
-operations with 3 nodes and 453 to 505 with 5.
+Seven checks hit the 10 second limit and are inconclusive, all with the options
+off: seeds 1441, 103910, 105667, 106350 and 108960 with 3 nodes, and 103081 and
+105238 with 5. Histories average 385 to 412 operations with 3 nodes and 432 to
+475 with 5.
 
 The same sweep with compaction off (`-snap-every=0`) is what CI runs at 500
-seeds next to the default one.
+seeds next to the default one; on the same day it passed with 0 inconclusive.
 
-With the options off the runs covered about 601 million simulated events and 273
-million messages (13.1 million dropped at random, 50.2 million cut by
-partitions, 11.7 million sent to a crashed node), with 446,314 injected
-partitions, 601,710 node crashes and 447,052 leader elections. Clients sent 13.9
-million commands and 5.7 million were acknowledged; every acknowledged one was
-found on every node after healing. With them on: about 622 million events and
-277 million messages (13.5 million dropped, 42.9 million cut by partitions, 11.6
-million sent to a crashed node), 446,456 partitions, 507,448 crashes and 406,422
-leader elections, 15.4 million commands sent and 6.2 million acknowledged. The
+Flow control makes the simulated cluster slower to get through its faults. A
+lost batch or a lost answer now holds that follower up until the two heartbeat
+intervals pass, where before the next proposal or heartbeat sent the entries
+again. Over seeds 200000-204999 with compaction off, clients had 4.7% to 5.7%
+fewer commands acknowledged than with the leader as it was before. The
+simulator drops up to 30% of messages; a gRPC stream loses messages only when it
+breaks or its queue is full.
+
+With the options off the runs covered about 565 million simulated events and 234
+million messages (11.1 million dropped at random, 46.0 million cut by
+partitions, 9.8 million sent to a crashed node), with 446,574 injected
+partitions, 580,608 node crashes and 437,333 leader elections. Clients sent 13.4
+million commands and 5.5 million were acknowledged; every acknowledged one was
+found on every node after healing. With them on: about 582 million events and
+234 million messages (11.4 million dropped, 38.2 million cut by partitions, 9.8
+million sent to a crashed node), 445,957 partitions, 495,687 crashes and 403,840
+leader elections, 14.8 million commands sent and 5.9 million acknowledged. The
 seeds are the same, but faults aimed at the leader or at a node that just voted
 land on different nodes once the two runs diverge, so the counts differ.
 
 Compaction was exercised in nearly every run. With the options off the nodes
-took 2.29 million snapshots, followers installed 107,441 of them, 2.29 million
+took 2.20 million snapshots, followers installed 104,005 of them, 2.07 million
 chunks of the store moved between nodes, and a node crashed in the middle of an
-install 50,469 times. With them on: 2.47 million snapshots, 127,261 installs,
-2.68 million chunks and 52,224 crashes mid-install. `TestSnapshotsAreExercised`
+install 46,573 times. With them on: 2.35 million snapshots, 122,418 installs,
+2.39 million chunks and 47,249 crashes mid-install. `TestSnapshotsAreExercised`
 fails if a short sweep stops taking and installing snapshots, so the numbers
 cannot quietly go to zero.
 
 A green run only means something if the simulator can go red. So
 `scripts/mutation-check.sh` plants known mistakes into a throwaway copy of the
 code and checks which suites notice (500 seeds per cluster size, the setting CI
-uses, run on 2026-12-20). The sweep runs three times: once with the continuous
+uses, run on 2026-12-21). The sweep runs three times: once with the continuous
 invariants only, once with Porcupine added, and once with compaction off, because
 with it on a follower never falls far enough behind for the replication path to
 see a long catch-up. Each runs under pre-vote and CheckQuorum off and on:
@@ -694,42 +724,45 @@ see a long catch-up. Each runs under pre-vote and CheckQuorum off and on:
 | --- | --- | --- | --- | --- |
 | Quorum is one vote too small | caught | caught (seed 1, Election Safety) | caught (same) | caught (same) |
 | Vote granted without the log up-to-date check | caught | caught (seed 1, Leader Completeness) | caught (same) | caught (same) |
-| `votedFor` not persisted | caught | caught (seed 125, Election Safety) | caught (same) | caught (seed 192) |
+| `votedFor` not persisted | caught | caught (seed 327, Election Safety) | caught (same) | caught (seed 224) |
 | Follower truncates on every AppendEntries | caught | caught (seed 1, committed index overwritten) | caught (same) | caught (same) |
-| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | survived | survived | caught (seed 2, log slice past the end) |
-| New leader appends no no-op | caught | caught (seed 97, liveness) | caught (same) | caught (seed 79) |
+| Follower commits `LeaderCommit` instead of `min(LeaderCommit, last new entry)` | caught | caught (seed 1, log slice past the end) | caught (same) | caught (same) |
+| New leader appends no no-op | caught | caught (seed 146, liveness) | caught (same) | caught (seed 190) |
 | Commit counts entries from older terms (Figure 8) | caught | survived | survived | survived |
 | Stale rejections move `nextIndex` | caught | survived | survived | survived |
-| Leader serves reads without the quorum confirmation | caught | survived | caught (seed 1, 3 nodes) | survived |
+| Leader serves reads without the quorum confirmation | caught | survived | caught (seed 2, 3 nodes) | survived |
 | Pre-vote raises the receiver's term | caught | caught (seed 1, liveness) | caught (same) | caught (same) |
 | Pre-vote ignores whether the candidate's log is up to date | caught | survived | survived | survived |
 | Pre-vote granted although a leader was heard from lately | caught | survived | survived | survived |
 | One pre-vote is enough to start the election | caught | survived | survived | survived |
-| CheckQuorum never steps the leader down | caught | survived | a check timed out (seed 396), no violation | survived |
+| CheckQuorum never steps the leader down | caught | survived | survived | survived |
 | CheckQuorum followers still adopt a higher term from a vote request | caught | survived | survived | survived |
 | Compaction drops one entry too many | caught | caught (seed 1, host contract) | caught (same) | survived |
 | Compaction may pass the applied index | caught | survived | survived | survived |
 | Leader sends entries, not a snapshot, below its first index | caught | caught (seed 1, panic) | caught (same) | survived |
-| Follower installs a snapshot that is not ahead of its commit index | caught | caught (seed 52, Leader Completeness) | caught (same) | survived |
+| Follower installs a snapshot that is not ahead of its commit index | caught | caught (seed 411, 5 nodes, Leader Completeness) | caught (same) | survived |
 | Follower accepts a snapshot whose last entry has another hash | caught | survived | survived | survived |
 | Follower keeps its old log after installing a snapshot | caught | caught (seed 1, host contract) | caught (same) | survived |
-| Follower treats a message that starts below its snapshot as a mismatch | caught | caught (seed 3, panic) | caught (same) | survived |
-| Term hint ignores the first index held | caught | caught (seed 3, panic) | caught (same) | survived |
+| Follower treats a message that starts below its snapshot as a mismatch | caught | caught (seed 1, panic) | caught (same) | survived |
+| Term hint ignores the first index held | caught | caught (seed 2, panic) | caught (same) | survived |
+| Leader sends entries although a batch is outstanding | caught | survived | survived | survived |
+| An unanswered batch is never taken for lost | caught | caught (seed 1, liveness) | caught (same) | caught (same) |
 
 The row for reads is what Porcupine adds. With the quorum round skipped, a leader in
 a minority partition answers reads from its own stale state. Every Raft
 invariant still holds, because nothing about the log is wrong; only the answers
-are. The `LeaderCommit` row is what the compaction-off column adds: with
-compaction on, no follower is ever more than a batch of 64 entries behind when
-AppendEntries reaches it, so a follower never commits past the end of its log. The
-log slice check in `raftLog.slice` turns that mistake into a panic in every run;
-before it, whether the mutant was caught depended on spare capacity in a slice. The
-compaction rows survive the compaction-off column because there is no compaction to
-plant them in.
+are. A follower that commits `LeaderCommit` as it comes commits past the end of
+its own log, and the check in `raftLog.slice` turns that into a panic in every
+run; before that check, whether the mutant was caught depended on spare capacity
+in a slice. The compaction rows survive the compaction-off column because there
+is no compaction to plant them in.
 
-Nine mutants survive every sweep and are caught only by table tests. The Figure 8
+Ten mutants survive every sweep and are caught only by table tests. The Figure 8
 hazard needs an exact log that the sweep's new leaders mask by appending their
-no-op first, and stale rejections cost speed, not safety. The five pre-vote and
+no-op first, and stale rejections cost speed, not safety. So does a leader that
+ignores what is outstanding: it costs traffic, which the sweep does not judge,
+and `TestReturningFollowerIsSentEachEntryOnce` fails on it (the script does not
+run that test against mutants). The five pre-vote and
 CheckQuorum mutants that survive change who may campaign and when a leader gives
 up. A wrong answer there costs availability, and the sweep checks safety and
 that the cluster converges after the faults stop, which a node that campaigns
@@ -741,9 +774,7 @@ receiver's term without a vote. Of the two compaction mutants that survive,
 compacting past the applied index is something the simulator's host never asks
 for, and a snapshot whose last entry has another hash is something no honest
 node sends; the table tests are the only defence against both, and they have it.
-CheckQuorum never stepping down was the one sweep outcome that is not a clean
-survive: a linearizability check timed out, which fails the sweep but is not a
-violation, and the script now reports it as such. The table tests are the primary
+The table tests are the primary
 defence for these rules, and the sweep is the primary defence for the
 interleavings. None of the mutants touches the batching change, so the
 sweep's coverage of it comes from the held-back proposals and the invariants,
@@ -762,7 +793,7 @@ never changes a node's address.
 ### Pre-vote and CheckQuorum in the simulator
 
 The same 10,000 seeds (100000-109999) at each cluster size, run under all four
-settings with compaction every 8 applied entries, per run, on 2026-12-20. A
+settings with compaction every 8 applied entries, per run, on 2026-12-21. A
 campaign is a node becoming a candidate; it is each time a node raised its own
 term. "Highest term" is the largest term any node reached. A needless step-down
 is defined above. Each cell is median / p99 / max over the 10,000 runs. Command:
@@ -772,32 +803,32 @@ is defined above. Each cell is median / p99 / max over the 10,000 runs. Command:
 
 | Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
 | --- | --- | --- | --- | --- | --- |
-| both off | 135 / 191 / 223 | 226 / 371 / 448 | 16 / 26 / 38 | 3 / 12 / 26 | 9,518 |
-| pre-vote only | 15 / 31 / 40 | 16 / 32 / 41 | 12 / 23 / 30 | 0 / 2 / 3 | 2,192 |
-| CheckQuorum only | 154 / 202 / 225 | 283 / 407 / 466 | 17 / 27 / 35 | 3 / 10 / 17 | 9,518 |
-| both on | 21 / 38 / 54 | 21 / 39 / 58 | 16 / 26 / 34 | 1 / 7 / 12 | 7,483 |
+| both off | 135 / 192 / 220 | 228 / 372 / 468 | 15 / 26 / 37 | 3 / 12 / 25 | 9,532 |
+| pre-vote only | 15 / 30 / 41 | 16 / 32 / 43 | 12 / 22 / 29 | 0 / 2 / 4 | 2,213 |
+| CheckQuorum only | 155 / 201 / 223 | 285 / 411 / 504 | 17 / 27 / 34 | 3 / 11 / 19 | 9,541 |
+| both on | 21 / 38 / 50 | 21 / 39 / 54 | 16 / 26 / 32 | 2 / 8 / 16 | 7,808 |
 
 5 nodes:
 
 | Setting | Highest term | Campaigns | Leaders elected | Needless step-downs | Runs with one or more |
 | --- | --- | --- | --- | --- | --- |
-| both off | 145 / 202 / 225 | 278 / 471 / 596 | 21 / 35 / 46 | 7 / 20 / 31 | 9,934 |
-| pre-vote only | 21 / 45 / 60 | 23 / 49 / 64 | 14 / 28 / 36 | 0 / 2 / 3 | 1,846 |
-| CheckQuorum only | 160 / 210 / 232 | 332 / 517 / 644 | 20 / 32 / 40 | 5 / 12 / 17 | 9,917 |
-| both on | 28 / 51 / 77 | 30 / 56 / 85 | 17 / 31 / 42 | 1 / 6 / 10 | 7,578 |
+| both off | 146 / 202 / 232 | 280 / 477 / 676 | 20 / 35 / 46 | 7 / 20 / 36 | 9,940 |
+| pre-vote only | 20 / 43 / 57 | 22 / 46 / 60 | 13 / 27 / 38 | 0 / 2 / 3 | 1,903 |
+| CheckQuorum only | 161 / 210 / 233 | 335 / 521 / 653 | 20 / 32 / 40 | 5 / 12 / 17 | 9,918 |
+| both on | 27 / 50 / 67 | 29 / 53 / 72 | 17 / 30 / 39 | 2 / 7 / 13 | 7,787 |
 
 Medians for both on against both off: the highest term goes from 135 to 21 with
-3 nodes and from 145 to 28 with 5, campaigns from 226 to 21 and from 278 to 30,
-and needless step-downs from 3 to 1 and from 7 to 1. With 5 nodes fewer leaders
-are elected as well (21.4 to 17.7 on average), so the extra terms with the
+3 nodes and from 146 to 27 with 5, campaigns from 228 to 21 and from 280 to 29,
+and needless step-downs from 3 to 2 and from 7 to 2. With 5 nodes fewer leaders
+are elected as well (20.8 to 17.6 on average), so the extra terms with the
 options off were elections that produced no leader; with 3 nodes the average is
-about the same (15.9 and 16.2).
+about the same (15.7 and 16.1).
 
 Pre-vote does nearly all of it. CheckQuorum alone does not lower the term: a
 candidate whose term is ignored by nodes with a leader never learns that term
-and keeps raising it, which is my reading of campaigns going up from 226 to 283.
-On top of pre-vote, CheckQuorum raises the needless step-downs from 0.24 to 1.75
-a run with 3 nodes (0.20 to 1.72 with 5) and the campaigns by 5 to 7 a run.
+and keeps raising it, which is my reading of campaigns going up from 228 to 285.
+On top of pre-vote, CheckQuorum raises the needless step-downs from 0.24 to 2.02
+a run with 3 nodes (0.21 to 1.87 with 5) and the campaigns by 6 to 7 a run.
 The simulator's election timeout is 100 ms, with latency spikes of up to 400 ms
 and drop rates up to 30%, so a leader sometimes hears from fewer than a majority
 for 100 ms while every link is open, and CheckQuorum then ends its term.
@@ -809,7 +840,8 @@ a mutant, not by these counters.
 ## Measured results
 
 All numbers below are from this Mac (Apple M4 Pro, 12 cores, macOS, Go 1.27.5,
-darwin/arm64), measured on 2026-12-20 with `go test` and no `-race`. They are
+darwin/arm64), measured with `go test` and no `-race`, on 2026-12-20 unless a
+section says otherwise. They are
 loopback numbers from one process: the three nodes, their clients and the
 gRPC stack share the CPUs, and all three nodes write their WAL with
 `F_FULLFSYNC` to the same SSD. Treat them as this machine's numbers, not a
@@ -824,7 +856,7 @@ CHAINLOG_MEASURE=1 go test -run TestMeasure -v -count=1 ./integration/
 Appends use a 128-byte payload, 5 seconds per row, three nodes with the WAL on
 and fsync on. "Before" is the commit that wired in the WAL and ReadIndex, with
 proposals handled one at a time and a broadcast per proposal. "After" is the
-final code. The after run's entries are 17 bytes longer because of the session
+code with batching, before flow control (next section). The after run's entries are 17 bytes longer because of the session
 header.
 
 | Clients | Before: appends/s | Before p50 / p99 | After: appends/s | After p50 / p99 |
@@ -866,6 +898,28 @@ What these show:
   not find out why it moves here.
 - None of this says what a real deployment would do: its nodes would have
   separate disks and a network between them.
+
+### Flow control
+
+Append throughput and latency on 2026-12-21, the commit before flow control
+(4cdce7a) against the code with it, three runs each, taken in turn. Same test
+and settings as above. The absolute numbers for 16 and 64 clients are higher
+than in the table above, for both builds; I did not find out why, so compare
+within a table.
+
+| Clients | Before: appends/s | Before p50 | Before p99 | After: appends/s | After p50 | After p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 89, 89, 93 | 11.8, 11.1, 11.1 ms | 13.9, 18.4, 16.2 ms | 95, 94, 95 | 10.9, 11.0, 11.0 ms | 13.0, 17.8, 14.8 ms |
+| 16 | 449, 603, 538 | 35.1, 23.1, 26.2 ms | 59.4, 49.6, 56.2 ms | 587, 578, 572 | 27.2, 27.5, 28.0 ms | 37.0, 37.1, 38.6 ms |
+| 64 | 1,758, 1,731, 1,727 | 36.4, 37.0, 39.0 ms | 58.2, 61.4, 59.4 ms | 2,464, 2,399, 2,441 | 26.0, 26.9, 26.1 ms | 34.1, 34.2, 36.0 ms |
+
+Nothing got worse that three runs can show. With 64 clients throughput is about
+1.4 times higher and p99 about 1.7 times lower; with 16 the p99 is lower and the
+rest overlaps. I expect the gain is the followers no longer receiving, and
+checking the hashes of, entries they already had: before, every `Ready` sent
+everything unanswered again, to followers that were keeping up too. I did not
+profile it. The failover numbers above were measured before flow control and I
+did not repeat them.
 
 ### Snapshots and compaction
 
@@ -918,40 +972,39 @@ Three restarts per cell. What the table says:
   1,850). I did not find out why the old build was slower and I would not read it
   as an effect of this change.
 
-Catch-up. A follower is stopped after 1,000 entries, the other two append
-200,000 more with 64 clients, then it is started. Time is from starting the node
-to its first Status answer that reports every entry. Bytes are what crossed
-loopback toward it, counted by a TCP proxy in front of every node. Run 1 has no
-byte figure: its proxy added a connection's bytes only when the connection
-closed, which missed the Raft stream that stays open. I fixed that for run 2.
+Catch-up, on 2026-12-21. A follower is stopped after 1,000 entries, the other
+two append 200,000 more with 64 clients, then it is started. Time is from
+starting the node to its first Status answer that reports every entry. Bytes are
+what crossed loopback toward it, counted by a TCP proxy in front of every node.
+"Before" is the commit before flow control (4cdce7a). Three runs of each:
 
-| | Time to catch up | Bytes sent toward it |
-| --- | --- | --- |
-| Compaction off: AppendEntries, run 1 | 20.2 s | |
-| Compaction off: AppendEntries, run 2 | 20.7 s | 24,051 MB |
-| Every 10,000: snapshot, run 1 | 1.5 s | |
-| Every 10,000: snapshot, run 2 | 2.8 s | 73.5 MB |
+| | Time to catch up | Bytes sent toward it | Snapshots installed |
+| --- | --- | --- | --- |
+| Before, compaction off | 22.8, 21.0, 21.0 s | 23,660, 23,595, 21,375 MB | 0 |
+| After, compaction off | 6.2, 5.8, 5.1 s | 59.8, 59.8, 59.7 MB | 0 |
+| Before, every 10,000 | 3.3, 2.8, 1.9 s | 79.7, 80.1, 84.2 MB | 1, 1, 1 |
+| After, every 10,000 | 3.4, 2.7, 2.3 s | 50.8, 51.0, 50.9 MB | 2, 2, 2 |
 
-The snapshot is 7 to 14 times faster here. The follower fetched the roughly
-189,000 entries between the end of its store and the leader's snapshot in one
-stream, and got the rest as ordinary entries. Part of the gap is that a stream of entries costs one disk
-write at the end, where AppendEntries costs one per batch of 256, and part is
-the next row.
-
-The first row's byte count is the result I did not expect. The 200,000 entries
-are about 42.6 MB, and the leader sent 24,051 MB toward the follower, about 560
-times as much. The cause is in the replication code that was there before this
-change, not in snapshots: the leader starts a new AppendEntries from `next` at
-every heartbeat and every commit, and each answer to any of them sends the next
-batch, so while a follower is far behind every heartbeat adds another chain
-sending the same batches, and the follower accepts all but the first as
-duplicates. About 600 heartbeats fall in 20 seconds. A follower within a batch
-or two of the leader never shows it. A snapshot avoids it for the bulk of the log
-(73.5 MB in the second snapshot run, of which the 10,000 entries after the
-snapshot are the amplified part). I did not fix it: the fix is flow control for
-AppendEntries (one batch outstanding to a follower that is far behind), it
-changes the messages the simulator pins, and it deserves its own measurement.
-It is the first item under What is next.
+- Before flow control the leader sent 500 to 555 times the bytes of the entries.
+  It started a new AppendEntries from `next` at every heartbeat and every commit,
+  and each answer to any of them sent the next batch, so every heartbeat added
+  another chain sending the same batches (BUGS.md, bug 5).
+- About 15 MB of what is left with compaction off is one batch of 256 entries
+  delivered 256 times. While the follower is down, the transport holds up to 512
+  messages for it, the leader adds the same batch again every time it takes it
+  for lost, and all of them arrive when it returns. I counted the entries with a
+  temporary print in the node. The transport is what keeps them; I did not
+  change it.
+- With compaction on, the time did not improve, and the follower now installs
+  two snapshots where it installed one. The same queue holds offers of an early
+  snapshot, made while the follower was down, so it fetches that one first and
+  then the current one.
+- A snapshot still catches up faster than AppendEntries, by about 2 times here
+  against 7 to 11 times before. A stream of fetched entries costs one disk write at the
+  end, where AppendEntries costs one per batch of 256.
+- Appending the 200,000 entries with one follower down took 67 to 70 s in these
+  runs and 158 to 216 s before. That is the same effect as in the throughput
+  table above, on the one follower still up.
 
 ## Fault testing with real processes
 
@@ -975,6 +1028,9 @@ that is cut off from its peers for its state, and can still send it writes.
 That matters: a leader isolated from the others is exactly the node a client
 must not be able to read stale data from. On macOS, Docker Desktop runs the
 containers inside one Linux VM; see the limits below.
+
+The runs reported below were made before the leader had flow control for
+AppendEntries.
 
 ### Running it
 
@@ -1337,11 +1393,11 @@ scripts/mutation-check.sh
 ## Scope
 
 In: leader election with pre-vote and CheckQuorum, log replication, the commit
-rule, persistence of term, vote and log on a write-ahead log, the conflict-index
-optimisation, the hash chain, ReadIndex reads, idempotent appends, batching,
-snapshots and log compaction with an audit store that keeps every entry, gRPC
-peers and clients, the simulator with its clients and checkers, and
-Porcupine on the client history.
+rule, persistence of term, vote and log on a write-ahead log, the
+conflict-index optimisation, the hash chain, ReadIndex reads, idempotent
+appends, batching, flow control for AppendEntries, snapshots and log compaction
+with an audit store that keeps every entry, gRPC peers and clients, the
+simulator with its clients and checkers, and Porcupine on the client history.
 
 Out for now:
 
@@ -1374,8 +1430,10 @@ not compared with a second node.
 
 ## What is next
 
-Flow control for AppendEntries: a leader should keep one batch outstanding to a
-follower that is far behind, instead of starting a new chain of batches at every
-heartbeat (see Snapshots and compaction under Measured results, where it sent
-560 times the bytes of the entries). Network faults that delay and drop instead of
-cutting cleanly (for example `tc netem` inside the containers).
+The transport should not deliver what was queued for a peer while it was down:
+on the catch-up above it accounts for about 15 MB of repeats and an extra
+snapshot install. One batch outstanding also caps a follower at 256 entries per
+round trip, which loopback hides; on a network with real latency a small window
+of batches may be needed, and I have not measured it. Network faults that delay
+and drop instead of cutting cleanly (for example `tc netem` inside the
+containers).

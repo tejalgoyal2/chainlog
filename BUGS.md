@@ -99,33 +99,50 @@ against the fixed compose file, so I cannot separate this bug's share of the
 60-second outage from other changes made at the same time; the log line and the
 absence of any such outage in the runs that followed are the evidence.
 
-## 5. A far-behind follower was sent every batch hundreds of times (found by measuring snapshots, not fixed)
+## 5. A far-behind follower was sent every batch hundreds of times (found by measuring snapshots)
 
 Symptom: a follower stopped while 200,000 entries (about 42.6 MB) were appended,
-then restarted with snapshots off, took 20 seconds to catch up, and the leader
-sent 24,051 MB toward it, about 560 times the data. `TestMeasureSnapshots` in
-`integration` counts the bytes through a TCP proxy. Nothing was wrong with the
-result: the follower's log was identical afterwards.
+then restarted with snapshots off, took 21 to 23 seconds to catch up, and the
+leader sent 21,375 to 23,660 MB toward it, 500 to 555 times the data.
+`TestMeasureSnapshots` in `integration` counts the bytes through a TCP proxy.
+Nothing was wrong with the result: the follower's log was identical afterwards.
 
-Root cause: In `raft/node.go`, the leader sends AppendEntries from `next[p]` at
-every heartbeat and every commit, and each success answer to any of them sends
-the next batch. Nothing limits how many batches are outstanding, so while a
-follower is far behind every heartbeat starts another chain that sends the same
-batches. The follower stores the first copy and accepts the rest as duplicates.
-About 660 heartbeats fall in 20 seconds, which matches the factor. A follower
-within a batch or two of the leader is not affected, which is why no test or
-sweep saw it.
+Root cause: In `raft/node.go`, the leader sent AppendEntries from `next[p]` at
+every heartbeat and every commit, and each success answer to any of them sent
+the next batch. Nothing limited how many batches were outstanding, so while a
+follower was far behind every heartbeat started another chain that sent the same
+batches. The follower stored the first copy and accepted the rest as duplicates.
+It was not only followers that were behind: every `Ready` with new proposals sent
+everything unanswered again, and in the simulator with no faults at all a
+follower that was keeping up was delivered about three times the entries it
+wrote.
 
-Fix: none yet. It needs flow control: one batch outstanding to a follower that
-is far behind, and a send from a heartbeat only when nothing is outstanding or
-the outstanding batch has timed out. That changes the messages the simulator
-pins and the latency the throughput table measures, so it should be its own
-change with its own measurement. Snapshots hide it for the bulk of a long
-absence (73.5 MB in the same test with snapshots on).
+Fix: flow control in the core. One batch of entries is outstanding to a follower
+at a time. While it is, heartbeats carry no entries, and only an answer that
+covers the batch releases it, so no second chain can start. A rejection resends
+at once, and a batch unanswered for two heartbeat intervals is sent again. The
+same catch-up now takes 5.1 to 6.2 s and 59.8 MB, and with 1, 16 and 64 clients
+appending, throughput and latency are no worse than before (README, "Flow
+control" and "Snapshots and compaction").
+
+What it costs, and what is left:
+
+- A lost batch waits out the two heartbeat intervals. In simulator seeds with
+  drops and no compaction, clients get about 5% fewer commands acknowledged
+  than before. I first used four intervals, which cost 8 to 9% and made one of
+  500 compaction-off linearizability checks time out, over the sweep's limit;
+  I compared one, two and four on a separate range of seeds and took two.
+  One interval is shorter than the simulator's slowest round trip and sent
+  followers 18 to 36% more than they needed, with no faults, in the seeds I read.
+- About 15 MB of the 59.8 MB is one batch delivered 256 times: the transport
+  keeps what was queued for a follower while it was down and delivers it all
+  when the follower returns. With snapshots on, the same queue makes the
+  follower install an outdated snapshot before the current one.
 
 Lesson: a replication test that checks the result cannot see a protocol that
-works by sending everything many times. The simulator counts messages, not
-bytes, and a byte count per follower would have shown this.
+works by sending everything many times. The simulator counted messages, not
+entries. It now counts the entries delivered to each node against the entries it
+had to write, and a test fails if the first passes 1.1 times the second.
 
 ## What the real-process runs did not find
 
