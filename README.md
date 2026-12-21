@@ -1030,7 +1030,7 @@ must not be able to read stale data from. On macOS, Docker Desktop runs the
 containers inside one Linux VM; see the limits below.
 
 The runs reported below were made before the leader had flow control for
-AppendEntries.
+AppendEntries, except the two under "Flow control on real processes".
 
 ### Running it
 
@@ -1319,6 +1319,24 @@ killed or cut off for a few seconds while the others wrote more than a few
 hundred entries, but I did not tie them to faults. A seed
 repeats the fault schedule and not the run, so I cannot say what any one fault did
 to the nodes in a run.
+
+### Flow control on real processes
+
+Seeds 201 and 202 again on 2026-12-21, with the same command and settings, on
+the code with flow control:
+
+| Seed | Duration | Operations | Appends acked | Kills (leader) | Pauses | Partitions | Majority losses | Snapshots taken | Installed | Transfers failed | Lost writes | Applied twice | Verify failures | Windows ok | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 201 | 5m05s | 810,123 | 405,806 | 29 (7) | 24 | 14 | 3 | 7,550 | 150 | 3 | 0 | 0 | 0 | 196 / 196 | passed |
+| 202 | 5m01s | 779,699 | 390,776 | 35 (11) | 20 | 16 | 1 | 7,408 | 125 | 0 | 0 | 0 | 0 | 189 / 189 | passed |
+
+All 405,813 and 390,787 acknowledged appends, probe writes included, were found
+where they were acknowledged. Failover p50 / max was 437 / 518 ms (7 samples)
+and 406 / 510 ms (11), against 436 / 500 and 415 / 542 ms for the same seeds
+before, so I see no change. Three snapshot transfers failed in run 201, and I
+again did not look at why before the containers were removed. More writes in run
+201 and fewer in run 202 than before is the spread between runs, not a
+throughput result.
 
 ### What this does not test
 
